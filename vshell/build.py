@@ -25,6 +25,7 @@ JS_FILES = [
     "core/utils.js",
     "core/md5.js",
     "core/store.js",
+    "core/sourcehealth.js",   # v0.6.227 用户需求：各数据源状况指示（主页状态条 + 分类卡片挂掉态）
     "core/saved.js",
     "core/watched.js",
     "core/characters.js",
@@ -44,9 +45,13 @@ JS_FILES = [
     "core/net.js",           # v0.5.6 插件数据源：V.net.fetch 双路径（原生 fetch → Flutter 桥代理）
     "core/data-source.js",   # v0.5.6 用户需求：设置面板「数据源」项（v0.5.10 独立化：无内置源）
     "core/multisource.js",   # v0.5.7 用户需求：多数据源核心（激活集/隐私排除/预取 k/并集读写）
+    "core/contentid.js",     # v0.6.166 用户拍板：内容身份索引（时长/标题/封面哈希 任二相同 → 同一视频）
     "core/aggregations.js",  # v0.6.1 用户需求：视频聚合（组=虚拟条目，phash 自动并入/主成员/播放排序）
+    "core/wallctx.js",       # v0.6.179 用户需求：来源墙上下文（角色墙点卡进详情→切抖音刷时用同一份列表）
+    "core/playpos.js",       # v0.6.183 用户需求：播放进度接力（抖音刷 ↔ 详情页互切自动同步进度）
     "core/videotable.js",    # v0.6.23 用户需求：每源视频 id 表（详情占位索引 + 详情回写；预览首写+详情恒覆盖）
     "core/switchoverlay.js", # v0.5.6 用户需求：数据源切换加载遮罩（切换标记+全屏 spinner）
+    "core/coverfallback.js", # v0.6.216 用户裁定：封面兜底（视频首帧；只对可见失败卡、每页限量、缓存）
     "adapters/site-adapter.js",
     # v0.5.10 独立化：bilibili 不再内置——已抽为独立插件文件
     # （vshell-flutter/bilibili.js，用户手动添加数据源注册）。
@@ -69,13 +74,19 @@ JS_FILES = [
     "services/sniffer.js",        # v0.5.6 第二十七轮：FetchV 式视频嗅探下载
     "services/medl.js",           # v0.5.6 第二十八轮：媒体直链下载引擎（m3u8→mp4/多线程）
     "components/download-fab.js",
+    "components/totop.js",         # v0.6.251 用户需求：快速回到顶部按钮（有视频墙的页面）
     "components/local-panel.js",   # v0.5.6 第十二轮：本地视频导入浮窗
     "components/sniffer-panel.js", # v0.5.6 第二十七轮：视频嗅探面板
     "pages/home.js",
     "pages/category.js",
     "pages/detail.js",
     "pages/watchlist.js",
+    "pages/history.js",    # v0.6.193 用户需求：观看历史（分源存储 + 聚合展示）
     "pages/blacklist.js",
+    "pages/local.js",      # v0.6.128 用户需求：本地视频独立页
+    "pages/mine.js",       # v0.6.139 用户需求：我的（待看/收藏/本地/设置 聚合页）
+    "pages/characters.js",  # v0.6.147 用户需求：角色列表独立页（原浮窗）
+    "pages/feedview.js",   # v0.6.162 用户需求：抖音刷独立页（#/feed，详情页进入）
     "pages/downloads.js",
     "pages/search.js",
     "pages/searchtags.js",

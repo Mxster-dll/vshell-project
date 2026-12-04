@@ -271,9 +271,44 @@
     V.charPicker._close = applyAndClose;
   }
 
-  /** 角色列表（v0.5.6 第十一轮，用户需求 1）：导航栏「角色」按钮入口。
-   *  两列长条（背景图）+ 右上角「打开角色管理」按钮 + 每角色右侧关注
-   *  按钮；点击长条 → 角色主页（统一进入方式）；空态引导添加 */
+  /** 角色长条列表内容（v0.6.147 用户需求：角色浮窗 → 独立页 #/characters）：
+   *  **浮窗与独立页共用这一份渲染**——已关注置顶 + 每角色右侧关注按钮 +
+   *  点击长条进角色主页；空态给引导文案。返回渲染出的角色数。
+   *  opts.onPick(c)   点击长条的回调（缺省 = 直接进角色主页）
+   *  opts.emptyText   空态文案 */
+  function fillList(container, opts) {
+    opts = opts || {};
+    container.innerHTML = '';
+    var chars = V.characters ? V.characters.list() : [];
+    if (!chars.length) {
+      container.appendChild(V.utils.el('div', { className: 'vshell-modal-sub' },
+        opts.emptyText || '还没有角色——点击「角色管理」新建'));
+      return 0;
+    }
+    // v0.5.6 第二十一轮需求 3：**已关注角色置顶**（保持组内原有顺序）
+    var followed = [], rest = [];
+    chars.forEach(function (c) {
+      if (V.characters.isFollowed && V.characters.isFollowed(c.name)) followed.push(c);
+      else rest.push(c);
+    });
+    var ordered = followed.concat(rest);
+    ordered.forEach(function (c) {
+      var row = charRow(c, function () {
+        if (opts.onPick) { opts.onPick(c); return; }
+        V.router.nav('/role/' + encodeURIComponent(c.name));
+      }, {
+        title: '进入角色主页：' + c.name, follow: true,
+        onFollowed: function () { fillList(container, opts); },   // 关注后立即置顶重排
+      });
+      container.appendChild(row);
+    });
+    return ordered.length;
+  }
+
+  /** 角色列表浮窗（v0.5.6 第十一轮，用户需求 1）：两列长条（背景图）+
+   *  右上角「打开角色管理」按钮；点击长条 → 角色主页。
+   *  v0.6.147：列表内容改由 fillList 提供（独立页 #/characters 复用同一份），
+   *  本浮窗保留给旧入口与兼容调用。 */
   function list() {
     if (panel) close();
     var listEl = V.utils.el('div', { className: 'vshell-tag-list vshell-char-list vshell-char-list2' });
@@ -291,30 +326,12 @@
       V.utils.el('span', {}, '角色管理'),
     ]);
 
-    function renderRows() {
-      listEl.innerHTML = '';
-      var chars = V.characters ? V.characters.list() : [];
-      if (!chars.length) {
-        listEl.appendChild(V.utils.el('div', { className: 'vshell-modal-sub' },
-          '还没有角色——点击右上角「角色管理」添加'));
-        return;
-      }
-      // v0.5.6 第二十一轮需求 3：**已关注角色置顶**（保持组内原有顺序）
-      var followed = [], rest = [];
-      chars.forEach(function (c) {
-        if (V.characters.isFollowed && V.characters.isFollowed(c.name)) followed.push(c);
-        else rest.push(c);
-      });
-      var ordered = followed.concat(rest);
-      ordered.forEach(function (c) {
-        var row = charRow(c, function () {
-          close();
-          V.router.nav('/role/' + encodeURIComponent(c.name));
-        }, { title: '进入角色主页：' + c.name, follow: true, onFollowed: renderRows });
-        listEl.appendChild(row);
-      });
-    }
-    renderRows();
+    fillList(listEl, {
+      onPick: function (c) {
+        close();
+        V.router.nav('/role/' + encodeURIComponent(c.name));
+      },
+    });
     build('角色列表', null, listEl, [], close, manageBtn);
     V.charPicker._close = close;
   }
@@ -323,6 +340,8 @@
     conflict: conflict,
     edit: edit,
     list: list,
+    /** v0.6.147：角色长条列表内容（独立页 #/characters 与浮窗共用） */
+    fillList: fillList,
     close: close,
   };
 })();

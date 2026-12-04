@@ -6,8 +6,11 @@
   width: 100%;
   /* 不再限制最大宽度（用户质疑 max-width）、不自带左右 padding：
      各页自行管理边距（详情页精确 60px，不被 outlet 20px 叠加）。
-     顶部 56px 让位：导航栏悬浮（fixed）后内容从其下方开始 */
-  padding: 56px 0 0;
+     顶部 56px 让位：导航栏悬浮（fixed）后内容从其下方开始。
+     v0.6.139：左侧 168px 让位桌面左栏 .vshell-sidebar（移动端由
+     responsive.css 覆盖回 0——那里底栏是浮动的，不占布局）
+     v0.6.151：左栏成卡片后让位 = 卡片间距 + 卡宽 + 卡片间距（与设置同源） */
+  padding: 56px 0 0 calc(168px + 2 * var(--vshell-card-gap, 6px));
   box-sizing: border-box;
 }
 /* 详情页固定视口高：底部留白会让 body 多出可滚 60px（与「详情页不能滚动」冲突） */
@@ -76,14 +79,17 @@
 /* ---------- 抖音刷页（v0.3.85 多页通用：待看/收藏/主页/搜索/黑名单）：
    feed 自身滚动（隐藏滚动条），页面不出现第二根滚动条 ---------- */
 .vshell-outlet:has(.vshell-feed) {
-  padding: 56px 0 0;                 /* 顶部让位悬浮导航栏 */
+  /* v0.6.151：顶部让位悬浮导航栏 + 左侧让位左栏卡片（间距与设置同源） */
+  padding: 56px 0 0 calc(168px + 2 * var(--vshell-card-gap, 6px));
   overflow: hidden;
 }
 .vshell-page-watchlist:has(.vshell-feed),
 .vshell-page-home:has(.vshell-feed),
 .vshell-page-search:has(.vshell-feed),
 .vshell-page-blacklist:has(.vshell-feed),
-.vshell-page-searchtags:has(.vshell-feed) {
+.vshell-page-local:has(.vshell-feed),
+.vshell-page-searchtags:has(.vshell-feed),
+.vshell-page-feedview:has(.vshell-feed) {
   height: calc(100dvh - 56px);
   display: flex;
   flex-direction: column;
@@ -91,7 +97,8 @@
   margin-right: 0;                      /* 刷页无容器滚动条，覆盖通用 16px */
 }
 .vshell-page-watchlist:has(.vshell-feed) .vshell-watchlist-body,
-.vshell-page-blacklist:has(.vshell-feed) .vshell-blacklist-body {
+.vshell-page-blacklist:has(.vshell-feed) .vshell-blacklist-body,
+.vshell-page-local:has(.vshell-feed) .vshell-local-body {
   flex: 1;
   min-height: 0;
   display: flex;
@@ -102,7 +109,8 @@
    v0.3.91：聚合搜索页同样无包装层 */
 .vshell-page-home:has(.vshell-feed) .vshell-wall-host,
 .vshell-page-search:has(.vshell-feed) .vshell-wall-host,
-.vshell-page-searchtags:has(.vshell-feed) .vshell-wall-host {
+.vshell-page-searchtags:has(.vshell-feed) .vshell-wall-host,
+.vshell-page-feedview:has(.vshell-feed) .vshell-wall-host {
   flex: 1;
   min-height: 0;
   display: flex;
@@ -112,7 +120,9 @@
 .vshell-page-home:has(.vshell-feed) .vshell-feed,
 .vshell-page-search:has(.vshell-feed) .vshell-feed,
 .vshell-page-blacklist:has(.vshell-feed) .vshell-feed,
-.vshell-page-searchtags:has(.vshell-feed) .vshell-feed {
+.vshell-page-local:has(.vshell-feed) .vshell-feed,
+.vshell-page-searchtags:has(.vshell-feed) .vshell-feed,
+.vshell-page-feedview:has(.vshell-feed) .vshell-feed {
   height: auto;
   flex: 1;
   min-height: 0;
@@ -121,6 +131,7 @@
 .vshell-page-home:has(.vshell-feed) .vshell-sections,
 .vshell-page-search:has(.vshell-feed) .vshell-page-head,
 .vshell-page-blacklist:has(.vshell-feed) .vshell-page-head,
+.vshell-page-local:has(.vshell-feed) .vshell-page-head,
 .vshell-page-searchtags:has(.vshell-feed) .vshell-page-head {
   display: none;
 }
@@ -200,6 +211,144 @@
   color: var(--vscode-foreground);
 }
 
+/* ---------- 数据源状况条（v0.6.227 用户需求：指示各数据源状况 +
+ *  源挂掉时主页对应分类卡片显示「挂了」） ----------
+ * mimic: 胶囊几何 = 分类 chip 同族（height 24 / padding 0 10px / 12px 字号 /
+ *   cornerRadius-small 圆角化的 pill）；取色沿用既有状态色口径——
+ *   正常 terminal-ansiGreen（同 .vsc-video-saved-mark.is-local）、
+ *   不稳定 editorLightBulb-foreground（同 .is-featured-mark）、
+ *   不可用 errorForeground（同 .is-fav/错误态）、未使用 descriptionForeground。 */
+.vshell-srcstatus {
+  display: flex;
+  align-items: center;
+  gap: 8px;                             /* Fluent sm */
+  flex-wrap: wrap;
+  margin: 3px 0 0;
+  padding: 0 2px 2px;
+  font-size: 12px;
+  color: var(--vscode-descriptionForeground);
+}
+.vshell-srcstatus-lead {
+  font-size: 14px;
+  flex: none;
+}
+.vshell .vshell-srcstatus-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;                             /* Fluent xs */
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 12px;
+  border: 1px solid var(--vscode-sideBar-border);
+  background: var(--vscode-surface-background);
+  color: var(--vscode-descriptionForeground);
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.vshell .vshell-srcstatus-item:hover {
+  background: var(--vscode-list-hoverBackground);
+  color: var(--vscode-foreground);
+}
+.vshell-srcstatus-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--vscode-descriptionForeground);
+}
+.vshell-srcstatus-dot.is-ok,
+.vshell .vshell-srcstatus-item.is-ok .vshell-srcstatus-dot {
+  background: var(--vscode-terminal-ansiGreen, #89d185);
+}
+.vshell-srcstatus-dot.is-degraded,
+.vshell .vshell-srcstatus-item.is-degraded .vshell-srcstatus-dot {
+  background: var(--vscode-editorLightBulb-foreground, #ffcc00);
+}
+.vshell-srcstatus-dot.is-down,
+.vshell .vshell-srcstatus-item.is-down .vshell-srcstatus-dot {
+  background: var(--vscode-errorForeground, #f85149);
+}
+.vshell-srcstatus-dot.is-unknown,
+.vshell .vshell-srcstatus-item.is-unknown .vshell-srcstatus-dot {
+  background: var(--vscode-descriptionForeground);
+}
+.vshell .vshell-srcstatus-item.is-down {
+  border-color: var(--vscode-errorForeground, #f85149);
+  color: var(--vscode-errorForeground, #f85149);
+}
+.vshell .vshell-srcstatus-item.is-degraded {
+  border-color: var(--vscode-editorLightBulb-foreground, #ffcc00);
+}
+
+/* 状态文案着色（设置页源卡是就地文本行；主页胶囊由父级 .is-* 统一着色） */
+.vshell-srcstatus-text.is-ok {
+  color: var(--vscode-terminal-ansiGreen, #89d185);
+}
+.vshell-srcstatus-text.is-degraded {
+  color: var(--vscode-editorLightBulb-foreground, #ffcc00);
+}
+.vshell-srcstatus-text.is-down {
+  color: var(--vscode-errorForeground, #f85149);
+}
+.vshell-srcstatus-text.is-unknown {
+  color: var(--vscode-descriptionForeground);
+}
+/* 设置页源卡的状态行（v0.6.227；单独一行避免与 head 里右对齐的 tag 抢 margin:auto） */
+.vshell-src-health {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+}
+.vshell-src-health[hidden] {
+  display: none;
+}
+.vshell-src-health .vshell-srcstatus-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 分类分组标题里的内联状态点/状态字（源挂掉时同样可见） */
+.vshell-sections-group-title .vshell-srcstatus-dot {
+  margin-left: 2px;
+}
+.vshell-sections-group-title .vshell-sections-group-state {
+  font-weight: 400;
+  font-size: 12px;
+  color: var(--vscode-descriptionForeground);
+}
+.vshell-sections-group.is-src-down .vshell-sections-group-state {
+  color: var(--vscode-errorForeground, #f85149);
+}
+
+/* 分类卡片「挂了」态：
+ *   .is-down     = 占位卡（源不可用 / 分类列表取不到，不可点）
+ *   .is-src-down = 已渲染的真实分类（源当前不可用，淡显但仍可点） */
+.vshell .vshell-section-chip.is-down {
+  color: var(--vscode-errorForeground, #f85149);
+  border-color: var(--vscode-errorForeground, #f85149);
+  background: transparent;
+  opacity: .9;
+  cursor: default;
+}
+.vshell .vshell-section-chip.is-down .codicon {
+  color: var(--vscode-errorForeground, #f85149);
+}
+.vshell .vshell-section-chip.is-src-down {
+  opacity: .55;
+}
+.vshell .vshell-section-chip.is-src-down:hover {
+  background: transparent;
+}
+/* 源挂了 → 分类卡片前置的红色警告图标（动态插入/移除，见 pages/home.js） */
+.vshell .vshell-section-chip.is-src-down .vshell-section-chip-warn {
+  color: var(--vscode-errorForeground, #f85149);
+}
+
 /* ---------- 详情页 ---------- */
 /* 布局学 bilibili 网页版两栏：左主（标题→信息→UP→播放→操作→简介）+
    右栏相关推荐列表（窄屏 responsive.css 落回单列）。
@@ -255,6 +404,31 @@
   overflow: hidden;
   /* v0.5.3：去除卡片阴影（用户需求：去除详情页上下方的阴影） */
 }
+/* v0.6.228：播放源异常提示条——挂在播放卡片内（hls/dash 致命错误、取播放源超时
+   或失败）。旧行为只有一闪而过的 toast，用户看到的是「视频一直在转圈」。
+   取色/间距/圆角全部走既有 token（带 fallback，见 v0.6.227 的透明色坑）。 */
+.vshell-detail-playnotice {
+  display: flex;
+  align-items: center;
+  gap: var(--vscode-spacing-size80, 8px);
+  margin: var(--vscode-spacing-size80, 8px);
+  padding: var(--vscode-spacing-size80, 8px) var(--vscode-spacing-size120, 12px);
+  background: var(--vscode-inputValidation-errorBackground, rgba(248, 81, 73, 0.12));
+  border: 1px solid var(--vscode-inputValidation-errorBorder, var(--vscode-errorForeground, #f85149));
+  border-radius: var(--vscode-cornerRadius-small, 4px);
+  color: var(--vscode-foreground);
+  font-size: var(--vscode-fontSize-label2, 12px);
+  line-height: 1.4;
+}
+.vshell-detail-playnotice .codicon {
+  flex: 0 0 auto;
+  font-size: 14px;
+  color: var(--vscode-errorForeground, #f85149);
+}
+.vshell-detail-playnotice-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.vshell-detail-playnotice-retry { flex: 0 0 auto; }
+/* 源不可达空态里的「重试」（core/sourcehealth.emptyState 生成） */
+.vshell-src-retry { margin-top: var(--vscode-spacing-size120, 12px); }
 .vshell-detail-title-row {
   /* v0.5.6 第十三轮需求 6：**无** padding-left / position（返回按钮已改
      挂 page 由 JS 定位，完全不影响本行布局） */
@@ -290,7 +464,10 @@
    标题行）；v0.5.6 第十二轮需求 11：位置改到 titleRow **左侧**；
    v0.5.6 第十三轮需求 6：**完全不影响 titleRow 布局**——不再用
    titleRow padding-left（标题会右移），改为挂 page 上由 JS 定位
-   （main overflow:hidden 会裁剪 left:-40px 的纯 CSS 溢出方案） */
+   （main overflow:hidden 会裁剪 left:-40px 的纯 CSS 溢出方案）
+   v0.6.211：详情页已无此按钮（移动端不显示返回按钮；桌面端升级为导航栏里的
+   ← / → 路由历史箭头，见 components.css 的 .vshell-nav-hist）——规则保留，
+   供其它页面照抄浮动返回按钮的几何（pages.css:527 那处即仿此） */
 .vshell .vshell-detail-back {
   position: absolute;
   z-index: 5;
@@ -566,6 +743,9 @@
 .vshell-role-banner.has-bg .vshell-role-stats {
   color: rgba(255, 255, 255, 0.85);
 }
+.vshell-role-banner.has-bg .vshell-role-reagg {
+  color: rgba(255, 255, 255, 0.85);
+}
 .vshell-role-avatar-box {
   display: flex;
   box-sizing: border-box;   /* v0.6.44 修：64px 含 1px 边框——与 hover 遮罩/wrap 严格对齐，遮罩不漏白边 */
@@ -682,6 +862,29 @@
 .vshell-role-stats {
   font-size: 12px;
   color: var(--vscode-descriptionForeground);
+}
+/* v0.6.229：统计行 + 「重新聚合」按钮（按钮小号 14px，与 chips 编辑按钮同款；
+   .vshell 前缀压过 base .vshell .vshell-icon-btn(32px)） */
+.vshell-role-stats-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.vshell .vshell-role-reagg {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  font-size: 12px;
+  color: var(--vscode-descriptionForeground);
+}
+.vshell .vshell-role-reagg .codicon {
+  font-size: 12px;
+}
+.vshell .vshell-role-reagg:hover {
+  color: var(--vscode-foreground);
+  background: rgba(127, 127, 127, 0.25);
+  transform: none;
 }
 
 /* ---- 代表作滚动排（v0.5.6 第七轮需求 4：一排循环平滑滚动的视频卡片） ----
@@ -1011,6 +1214,94 @@
   margin-top: 6px;
 }
 
+/* ---------- 观看历史独立页（v0.6.193 用户需求） ----------
+   分源存储 + 聚合展示：页头（标题/合计/清除）+ 源筛选 chips + 按天分组的墙。
+   几何全部沿用既有控件的口径（chips 仿 .vshell-group-chip，
+   components.css:859；分组标题仿 .vshell-mine-group-title，components.css:4584），
+   不新造 token 数值。 */
+.vshell-hist-clear {
+  margin-left: auto;   /* 页头是 flex：清除按钮靠右（同 .vshell-local-controls 口径） */
+}
+/* 二次确认态变红（同下载页 .vshell-dl-clearwatched.is-confirm，pages.css:1052） */
+.vshell .vshell-hist-clear.is-confirm {
+  border-color: var(--vscode-errorForeground);
+  color: var(--vscode-errorForeground);
+  background: rgba(248, 81, 73, 0.08);
+}
+/* 撤销态：清除已发生，按钮变成「撤销清除（N 条）」——用强调色而不是危险色 */
+.vshell .vshell-hist-clear.is-undo {
+  border-color: var(--vscode-focusBorder, #007fd4);
+  color: var(--vscode-textLink-foreground, #3794ff);
+}
+.vshell-hist-chips {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  row-gap: 8px;
+  padding: 0 0 12px;
+}
+/* mimic: .vshell-group-chip（components.css:859）——胶囊筛选按钮。
+ * ★选择器必须带 `.vshell ` 前缀（0,2,0）：base.css:46 的 `.vshell button`
+ *   （0,1,1）会吃掉 border/padding/font 声明，只写 `.vshell-hist-chip` 会
+ *   渲染成「无边距无边框的纯文字」（实测踩到：padding 0px、font 13px）。 */
+.vshell .vshell-hist-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+  padding: 3px 10px;
+  border: 1px solid var(--vscode-sideBar-border, rgba(128, 128, 128, 0.35));
+  border-radius: 12px;
+  background: transparent;
+  color: var(--vscode-foreground);
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+}
+.vshell .vshell-hist-chip:hover { background: var(--vscode-list-hoverBackground, rgba(128, 128, 128, 0.15)); }
+.vshell .vshell-hist-chip.is-active {
+  border-color: var(--vscode-focusBorder, #007fd4);
+  background: var(--vscode-list-activeSelectionBackground, #094771);
+  color: var(--vscode-list-activeSelectionForeground, #ffffff);
+}
+.vshell .vshell-hist-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vshell .vshell-hist-chip-num {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.7;
+}
+.vshell .vshell-hist-chip.is-active .vshell-hist-chip-num { opacity: 0.85; }
+.vshell-hist-group { margin-bottom: 18px; }
+/* mimic: .vshell-mine-group-title（components.css:4584） */
+.vshell-hist-group-title {
+  padding: 0 4px 8px;
+  font-size: var(--vscode-fontSize-label2);
+  color: var(--vscode-descriptionForeground);
+}
+.vshell-hist-more {
+  display: flex;
+  justify-content: center;
+  padding: 4px 0 20px;
+}
+
+/* ---------- 本地视频独立页（v0.6.128 用户需求：本地视频也是一个独立的视频页面） ----------
+   数据 V.localVideos；双视图与待看/收藏一致（墙 V.wall / 刷 V.feed）；
+   导入与管理复用 V.localPanel 浮窗。刷模式下页头隐藏（见上方 :has(.vshell-feed) 组）。 */
+.vshell-local-body {
+  margin-top: 6px;
+}
+.vshell-local-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;   /* 页头是 flex：控件靠右 */
+}
+
 /* ---------- 下载管理 ---------- */
 .vshell-downloads-controls {
   display: flex;
@@ -1166,3 +1457,49 @@
   left: calc(var(--vscode-spacing-size40) + 36px);
 }
 .vshell .vshell-role-exclude-btn:hover { color: var(--vscode-list-warningForeground, #cca700); }
+
+/* ===== v0.6.251 用户需求：角色页内搜索（角色 banner 内） ===== */
+.vshell-role-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  width: 280px;
+  max-width: 100%;
+  height: 26px;
+  padding: 0 4px 0 8px;
+  box-sizing: border-box;
+  border: 1px solid var(--vscode-input-border, rgba(128, 128, 128, 0.3));
+  border-radius: 6px;
+  background: var(--vscode-input-background, rgba(0, 0, 0, 0.25));
+  color: var(--vscode-input-foreground, var(--vscode-foreground, #ccc));
+}
+.vshell-role-search:focus-within { border-color: var(--vscode-focusBorder, #007fd4); }
+.vshell-role-search-icon { font-size: 13px; opacity: 0.75; flex: none; }
+.vshell-role-search-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  font-family: inherit;
+}
+.vshell-role-search-input::placeholder { color: var(--vscode-input-placeholderForeground, #8a8a8a); }
+.vshell-role-search-input::-webkit-search-cancel-button { display: none; }
+.vshell-role-search-count {
+  flex: none;
+  display: none;
+  font-size: 11px;
+  opacity: 0.85;
+  white-space: nowrap;
+}
+.vshell-role-search-count.is-shown { display: inline; }
+.vshell-role-search-clear { flex: none; width: 18px; height: 18px; }
+.vshell-role-search-clear .codicon { font-size: 12px; }
+@media (max-width: 768px) {
+  .vshell-role-search { width: 100%; }
+  .vshell-role-search-count { font-size: 10px; }
+}

@@ -143,11 +143,25 @@
   // WebView2 CORS）+ 插件数据源注册表（Flutter 只记本地文件路径）----
   // netFetch 返回 {ok, status, text, finalUrl, headers}（finalUrl=重定向最终
   // URL，headers=响应头普通对象）——纯透传，Dart 侧字段变更自动带出。
+  // ---- 窗口控制桥（v0.6.170 用户需求：取消系统标题栏，三键放到自绘导航栏右上角）----
+  // 只有 Windows 桌面壳有窗口概念（Android 走 inappwebview，bridge() 为 null）→ win 为 null，
+  // web 侧据此不渲染三键、不装拖拽。close/最小化/拖拽是 fire-and-forget（不需要回值、
+  // 也不会因为窗口消失而留下悬挂 Promise），只有 isMaximized 需要返回值。
+  var winBridge = bridge();
   window.__VS_PLATFORM__ = {
     netFetch: function (url, opts) { return call('netFetch', [url, opts || {}]); },
     sourceAdd: function () { return call('sourceAdd'); },
     sourceList: function () { return call('sourceList'); },
     sourceRemove: function (id) { return call('sourceRemove', [id]); },
     sourceLoad: function (id) { return call('sourceLoad', [id]); },
+    win: winBridge ? {
+      minimize: function () { postNativeFire({ id: 'w' + (++seq), method: 'winMinimize', args: [] }); },
+      toggleMax: function () { postNativeFire({ id: 'w' + (++seq), method: 'winToggleMax', args: [] }); },
+      close: function () { postNativeFire({ id: 'w' + (++seq), method: 'winClose', args: [] }); },
+      startDrag: function () { postNativeFire({ id: 'w' + (++seq), method: 'winStartDrag', args: [] }); },
+      isMaximized: function () {
+        return call('winIsMaximized').catch(function () { return false; });
+      },
+    } : null,
   };
 })();

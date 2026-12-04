@@ -484,7 +484,7 @@
    * 建立分镜识别。对已缓冲区间（主视频 buffered ∪ 悬停预览 buffered）
    * 串行 seek → 采样分析：已缓冲字节是本地读，seek 即时出帧、不占网络，
    * 比等待播放到该位置更早产出节点。
-   * opts: { id, container, ranges:[{s,e}], onProgress(coveredRanges), onDone }
+   * opts: { id, container, ranges:[{s,e}], onUpdate(), onProgress(coveredRanges), onDone }
    * 返回 stop()。与快扫（全片 8x 慢扫）并行互补：快扫覆盖全片、本扫描
    * 即时覆盖已缓存区间；节点同存 shots3.<id>（mergeUnique 合并）。
    * 只支持直链源（durl/dash.video）；HLS（17c）无直链 → 空跑安全降级。 */
@@ -492,9 +492,11 @@
     var id = opts && opts.id;
     var box = opts && opts.container;
     if (!id || !playInfo || !box) return function () {};
+    // v0.6.103 保持调用方传入顺序（detail/feed 已按「末段优先」排序——
+    // 头段由边播/快扫天然覆盖，缓存识别应优先扫 seek 后的中段新缓存）
     var ranges = (opts.ranges || []).filter(function (r) {
       return r && isFinite(r.s) && isFinite(r.e) && r.e - r.s >= TS;
-    }).sort(function (a, b) { return a.s - b.s; });
+    });
     if (!ranges.length) return function () {};
     var video = null;
     var an = new Analyzer();
@@ -546,7 +548,20 @@
     }
     function samplerTick() {
       if (finished || !video) return;
-      if (Date.now() - lastAdv > 15000) { finish(); return; }   // 15s 无推进 → 放弃（防卡死占 busy）
+      // v0.6.103 单区间卡死不再整体放弃：记当前进度为完成段 → 续扫下一区间
+      // （头段带宽不足卡住不再拖累中段——「只能从头跑」根因之一；
+      //   全部区间都卡过才 finish，让 feedCacheScan 下次续扫）
+      if (Date.now() - lastAdv > 15000) {
+        var r0 = ranges[idx];
+        if (r0 && video.currentTime > r0.s + 0.3) {
+          doneRanges.push({ s: r0.s, e: Math.min(video.currentTime, r0.e) });
+        }
+        idx++;
+        progress();
+        if (idx >= ranges.length) { finish(); return; }
+        startRange();
+        return;
+      }
       var r = ranges[idx];
       if (!r) { finish(); return; }
       if (video.readyState < 2) return;
@@ -561,16 +576,42 @@
         return;
       }
       if (Math.abs(t - lastT) > 0.05) { lastAdv = Date.now(); lastT = t; }
-      // v0.6.99 防卡：autoplay 被拒（无用户交互）时 video 保持 paused——
+      // v0.6.100 防卡：autoplay 被拒（无用户交互）时 video 保持 paused——
       // 已缓冲字节是本地读，seek 即时出帧，seek 步进同样能采样，不依赖播放
+      // v0.6.101 中间段支持：seek 目标钳制到实际缓冲内——seek 超出缓冲边界
+      // 会触发网络等待卡住（15s 超时才放弃）；钳制后扫到缓冲尽头即记
+      // 当前进度为完成段，剩余部分由 feedCacheScan 下次续扫（缓冲增长后补）
       if (video.paused) {
-        try { video.currentTime = Math.min(r.e - 0.1, t + 1); } catch (e) { /* noop */ }
+        var bufEnd = 0;
+        try {
+          var b = video.buffered;
+          if (b) {
+            for (var bi = 0; bi < b.length; bi++) {
+              if (b.start(bi) <= t + 0.5 && b.end(bi) > bufEnd) bufEnd = b.end(bi);
+            }
+          }
+        } catch (e) { /* noop */ }
+        if (bufEnd > t + 0.05) {
+          try { video.currentTime = Math.min(r.e - 0.1, t + 1, bufEnd - 0.1); } catch (e) { /* noop */ }
+        } else {
+          // 缓冲到头但区间未完成：记当前进度为完成段，让出（下次续扫剩余）
+          if (t > r.s + 0.3) doneRanges.push({ s: r.s, e: t });
+          idx++;
+          progress();
+          startRange();
+          return;
+        }
       }
       var feat = null;
       try { feat = sample(video, 'cachescan'); } catch (e) { feat = null; }
       if (feat) {
         var news = an.ingest(feat);
-        if (news.length) save(id, an.shots);
+        if (news.length) {
+          save(id, an.shots);
+          // v0.6.103 产点通知：进度条节点实时刷新（此前只持久化不重渲染，
+          // 用户看不到中段节点出现）
+          if (opts.onUpdate) { try { opts.onUpdate(); } catch (e) { /* noop */ } }
+        }
       }
       progress();
     }

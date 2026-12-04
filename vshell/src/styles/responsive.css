@@ -14,7 +14,15 @@
 @media (max-width: 1080px) {
   .vshell-outlet {
     /* 顶部必须保留 56px 悬浮导航栏让位（曾漏掉被 fixed 导航栏挡内容） */
-    padding: 56px 0 48px;
+    /* v0.6.144：桌面左侧导航栏 168px 也必须在此断点保留——responsive.css 最后
+       加载，这条会覆盖 pages.css 的基础规则；漏掉左侧值会让 769–1080px 宽度下
+       outlet 的 padding-left 归零，主内容整块压到 168px 侧栏之下（用户报「主显
+       示区被侧边栏遮挡」）。移动端 ≤768 由下方断点重置为 0（侧栏那时不显示）。 */
+    padding: 56px 0 48px calc(168px + 2 * var(--vshell-card-gap, 6px));
+  }
+  /* v0.6.144：刷页容器不吃底部 48px（否则 feed 比视口矮 48px 露黑边），左右仍让位侧栏 */
+  .vshell-outlet:has(.vshell-feed) {
+    padding: 56px 0 0 calc(168px + 2 * var(--vshell-card-gap, 6px));
   }
   .vshell-page {
     padding: 0 14px;
@@ -23,7 +31,28 @@
     /* 单列落回普通页面流：恢复页面滚动（固定视口高仅桌面两栏适用） */
     height: auto;
     overflow: visible;
-    padding: 0;
+    padding: 0;                 /* 视频要全宽无边（配合移动端播放器去圆角）——见下方文字块补白 */
+  }
+  /* ★v0.6.209 用户反馈「视频详情页，标题和时间距离左侧边界太近」：
+     上面把 page 的 padding 清 0 之后，标题行 / 信息条（日期）/ UP 行 / 操作行 /
+     相关列表 **全部贴到了边界**（实测 700px 视口下标题 x=0、924px 下也是 0）。
+     这里给 main 里**除播放器卡片以外**的块补上与 .vshell-page 同档的 14px 水平留白
+     （= 本文件 @media(max-width:1080px) 给普通页面的边距）⇒ 视频仍是全宽，
+     文字/控件有正常边距。只写 padding-left/right（长写），不覆盖各块自己的上下留白。 */
+  .vshell-page-detail .vshell-detail-title-row,
+  .vshell-page-detail .vshell-detail-stats,
+  .vshell-page-detail .vshell-detail-up,
+  .vshell-page-detail .vshell-detail-actions,
+  .vshell-page-detail .vshell-detail-side {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+  /* 自带底色/描边的块（简介卡、播放时间轴）改用 **margin** 外缩——用 padding 的话
+     色块本身仍会贴到边界（它们各自的 padding 是内边距，别动） */
+  .vshell-page-detail .vshell-detail-desc,
+  .vshell-page-detail .vshell-detail-timeline {
+    margin-left: 14px;
+    margin-right: 14px;
   }
   .vshell-detail-layout {
     flex: none;
@@ -56,6 +85,34 @@
 
 /* 平板/手机 */
 @media (max-width: 768px) {
+  /* v0.6.148/0.6.149 用户需求：移动端分类卡片里各按钮的间距收紧、**一行放 4 个**
+     （原来 auto-fill minmax(112px,1fr) 在手机上只落 2–3 列）。固定 4 列，
+     卡片内边距与按钮内边距同步收紧，给第 4 列腾宽度。 */
+  .vshell-sections-grid {
+    gap: 4px;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .vshell-sections-group {
+    padding: 10px;
+  }
+  /* 注意：chip 基规则是 .vshell .vshell-section-chip (0,2,0)，
+     此处必须带同样的 .vshell 前缀才压得住（同组的 <a>/<button> 分色坑） */
+  .vshell .vshell-section-chip {
+    padding: 8px 4px;
+    font-size: 12px;
+  }
+  /* v0.6.150/0.6.151 用户需求：移动端内容离屏幕左右边缘太远（原 14px，来自本
+     文件 ≤1080 档的 .vshell-page）→ 收到 4px。排除详情页（≤1080 档已置 0，
+     视频区需满宽）与刷页（:has(.vshell-feed) 自身置 0，抖音刷须满宽），
+     故用 (0,3,0) 的 :not 组合，不去覆盖它们。 */
+  .vshell-page:not(.vshell-page-detail):not(:has(.vshell-feed)) {
+    padding-left: 4px;
+    padding-right: 4px;
+  }
+  /* 分类卡片内边距 10 → 8 → 6，按钮继续贴边（配合上面的页面 4px） */
+  .vshell-sections-group {
+    padding: 6px;
+  }
   /* 移动端隐藏页面滚动条（用户需求）：触摸滚动为主，滚动条视觉冗余 */
   .vshell-page::-webkit-scrollbar {
     display: none;
@@ -63,56 +120,248 @@
     height: 0;
   }
   /* 移动端导航重构（用户需求）：vshell 字样/版本号隐藏；右端 7 个操作按钮
-     整体移到底部工具条；顶部仅保留 [模式钮 搜索框 布局钮]
-     （home 按钮一并隐藏——顶部只留搜索与两个显示模式切换按钮） */
+     整体移到底部工具条；顶部仅保留 [搜索框]（v0.6.162 模式钮已退役；
+     v0.6.198 卡片布局钮与 详情↔抖音刷 钮也下移到底栏两侧 → 顶栏移动端
+     只剩搜索框，窗口三键仍在右上角） */
   .vshell-nav-brand { display: none; }
-  .vshell-nav-home { display: none; }
+  /* v0.6.199 用户需求：移动端不显示窗口三键（最小化 / 最大化 / 关闭）——
+     触屏/手机上无窗口可管，窄窗口下它们也只是占掉顶栏右上角。DOM 保留
+     （只隐藏）：导航栏空白处仍是拖动区（双击可最大化/还原），768 断点回到
+     桌面宽度时三键自动复现。
+     v0.6.201：由 display:none 改为**收起动画**（max-width 132→0 + 淡出），
+     断点来回切换时三键是滑入滑出而不是啪一下出现/消失。 */
+  .vshell .vshell-win-controls {
+    /* ★v0.6.211：顺带修「搜索框偏心」——收起（max-width:0）后它仍是 flex 项，
+       会给导航栏多贡献一个 gap（本断点 6px），把 flex:1 的搜索框挤窄并推偏：
+       实测 420 宽下 mid=215（去 gap 后 212 ＝ 居中）。**脱离文档流**即不再计入
+       flex gap（与 .vshell-nav-hist 同款处理）。 */
+    position: absolute;
+    right: 16px;
+    top: 8px;
+    max-width: 0;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    overflow: hidden;
+    transition: max-width 220ms cubic-bezier(0.4, 0, 0.2, 1), opacity 160ms ease,
+      visibility 0s linear 220ms;
+  }
+  /* v0.6.211 用户需求：移动端不显示「返回按钮」——路由历史箭头（← / →）整颗收起
+     （它们是桌面端的全页面路由导航；移动端靠系统/手势返回 + 底栏导航）。
+     与窗口三键同款收起动画（max-width + 淡出 + 延迟 visibility）。 */
+  .vshell .vshell-nav-hist {
+    /* ★必须**脱离文档流**：收起后它仍是 flex 项，会给导航栏多贡献一个 gap
+       （本断点下 navbar gap:6px、padding 8px 10px）→ 实测 420 宽下搜索框
+       从 x=10 w=400 被挤成 x=26 w=384（偏心），v0.6.199 修好的对称性被破坏。 */
+    position: absolute;
+    left: 16px;
+    top: 11px;
+    max-width: 0;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition: max-width 220ms cubic-bezier(0.4, 0, 0.2, 1), opacity 160ms ease,
+      visibility 0s linear 220ms;
+  }
+  /* 配套：三键没了，`has-win-controls` 的 padding-right:0（components.css，为让
+     关闭键贴窗口右缘）在移动端就成了「右边没内边距」→ 搜索框左右不对称
+     （实测 420 宽下 左 10 / 右 0）。恢复本文件给移动端的 10px。 */
+  .vshell-navbar.has-win-controls { padding-right: 10px; }
+  /* v0.6.143：顶栏主页按钮已整体移除（原移动端这条 display:none 随之作废） */
   .vshell-nav-mode { order: 1; }
   .vshell-nav-center { order: 2; }
+  /* v0.6.198：两颗圆钮搬到 .vshell-nav-dock 后不再参与顶栏排序
+     （留 order 只为 >768px 回位时不跳变） */
   .vshell-nav-layout { order: 3; margin-left: 0; }
-  .vshell-nav-actions {
-    position: fixed;
-    left: 0;
-    right: 0;
-    bottom: 0;                 /* 视口底部（挂 body 直系，无 backdrop-filter 吞定位） */
-    top: auto;
-    height: 52px;
-    padding: 0;
+  /* v0.6.139 用户需求（UI 重构）：底部由「贴底通栏（7 个图标）」改为
+     **悬浮圆角胶囊**（只留 主页 / 我的；待看/收藏/本地/下载/设置 都在
+     「我的」页 #/mine）。桌面左栏在移动端隐藏。 */
+  .vshell-sidebar { display: none; }
+  /* ---------- v0.6.198 用户需求：底部导航 = 中心导航条 + 左右各一颗圆钮 ----------
+     结构（navbar.js 的 dockEl）：
+       .vshell-nav-dock = [左圆钮:卡片布局] [.vshell-nav-bottombar:主页/待看/角色/我的] [右圆钮:详情↔抖音刷]
+     dock 是唯一的 fixed 定位者，且必须挂 body 直系（navbar 的 backdrop-filter
+     会创建 containing block → fixed 后代会被钉在 navbar 内、不贴底）；
+     胶囊与圆钮都是 static/相对，靠 flex 排布：胶囊 flex:1。
+     ★两颗圆钮**按需出现**（由 navbar.js 的 syncLayoutBtn / syncCross 写
+     `.is-nav-hidden`：左钮仅有视频墙时、右钮仅 #/video 与 #/feed）→ 不显示时
+     宽度收到 0、不占位、左右不留空档，胶囊自动拉伸占满整行（用户明确要求）；
+     v0.6.201 起收放走 width/margin/opacity 过渡（有动画，不再是瞬变）。 */
+  .vshell-nav-dock {
     display: flex;
+    position: fixed;
+    left: 14px;
+    right: 14px;
+    bottom: calc(14px + env(safe-area-inset-bottom, 0px));
     align-items: center;
-    background: rgba(24, 24, 24, 0.92);
-    -webkit-backdrop-filter: blur(10px);
-    backdrop-filter: blur(10px);
-    border-top: 1px solid var(--vscode-panel-border);
+    gap: 0;                    /* v0.6.201：圆钮与条之间改用 margin（gap 不可动画） */
     z-index: 60;               /* 与导航栏同层 */
   }
-  .vshell.theme-light .vshell-nav-actions {
-    background: rgba(255, 255, 255, 0.92);
+  /* 圆钮与导航条的 8px 间距——做成 margin 才能跟着圆钮一起收放 */
+  .vshell-nav-dock > .vshell-nav-dock-btn:first-child { margin-right: 8px; }
+  .vshell-nav-dock > .vshell-nav-dock-btn:last-child { margin-left: 8px; }
+  .vshell-nav-bottombar {
+    display: flex;
+    /* v0.6.204：relative（不是 static）——滑动指示器要以此为包含块；仍在文档流里，
+       定位交给 .vshell-nav-dock（fixed），不改条的位置 */
+    position: relative;
+    flex: 1 1 auto;            /* 圆钮缺席时自动占满整行 */
+    min-width: 0;
+    height: 58px;
+    box-sizing: border-box;
+    padding: 6px;
+    gap: 6px;
+    border-radius: 29px;
+    background: rgba(32, 32, 32, 0.66);
+    -webkit-backdrop-filter: blur(18px) saturate(160%);
+    backdrop-filter: blur(18px) saturate(160%);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.3);
   }
-  .vshell-nav-actions .vshell-nav-btn {
-    flex: 1;
-    justify-content: center;
+  /* 圆钮：严格圆形、高度与导航条一致、毛玻璃/描边/阴影同一套值（用户要求
+     「圆形、高度与导航条一致、样式也一致」） */
+  .vshell .vshell-nav-dock .vshell-nav-dock-btn {
+    flex: 0 0 auto;
+    /* ★必须显式 order:0：本文件上方为**旧顶栏**写的
+       `.vshell-nav-layout{order:3}`（以及 .vshell-nav-cross 的 order）在
+       flex 容器里同样生效 → 会把「左圆钮」排到导航条右边（实测 x=452 跑到最右）。
+       圆钮现在归 dock 管，DOM 顺序即视觉顺序：左钮 → 条 → 右钮 */
+    order: 0;
+    width: 58px;
+    height: 58px;
     padding: 0;
-    height: 100%;
-    border-radius: 0;
+    border-radius: 50%;
+    justify-content: center;
+    gap: 0;
+    background: rgba(32, 32, 32, 0.66);
+    -webkit-backdrop-filter: blur(18px) saturate(160%);
+    backdrop-filter: blur(18px) saturate(160%);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.3);
+    color: var(--vscode-foreground);
+    /* v0.6.201：出现/消失动画——width 58→0 + 间距（margin）归零，导航条同步被
+       挤开/占满；transform 微缩让「收」有手感。visibility 延迟到动画结束。 */
+    transition: background 120ms ease, color 120ms ease,
+      width 220ms cubic-bezier(0.4, 0, 0.2, 1),
+      margin 220ms cubic-bezier(0.4, 0, 0.2, 1),
+      opacity 160ms ease,
+      transform 220ms cubic-bezier(0.4, 0, 0.2, 1),
+      visibility 0s linear 0s;
   }
-  /* 桌面 rules 的 margin-left:auto 在固定工具条内不适用（flex:1 均分） */
-  .vshell-nav-actions .vshell-nav-btn:first-child {
+  /* 圆钮收起态（比上面的圆钮规则多一个类，压得住 width:58px 与 margin 8px） */
+  .vshell .vshell-nav-dock .vshell-nav-dock-btn.is-nav-hidden {
+    width: 0;
     margin-left: 0;
+    margin-right: 0;
+    padding: 0;
+    /* ★border 也要归零：只收 width 会留下 ~1px 描边细条（实测导航条被顶到 x=15
+       而不是 dock 左缘 14）→ 视觉上像一条发丝缝 */
+    border-width: 0;
+    opacity: 0;
+    transform: scale(0.6);
+    visibility: hidden;
+    pointer-events: none;
+    overflow: hidden;
+    transition: background 120ms ease, color 120ms ease,
+      width 220ms cubic-bezier(0.4, 0, 0.2, 1),
+      margin 220ms cubic-bezier(0.4, 0, 0.2, 1),
+      border-width 220ms cubic-bezier(0.4, 0, 0.2, 1),
+      opacity 160ms ease,
+      transform 220ms cubic-bezier(0.4, 0, 0.2, 1),
+      visibility 0s linear 220ms;
   }
-  /* 底部工具条让位：页面内容/FAB/feed 动作列/toast/全屏隐藏 */
-  .vshell-outlet { padding-bottom: 64px; }
-  .vshell-fab { bottom: 70px; }
-  .vshell-feed-actions { bottom: 108px; }
-  .vshell-toast-host { bottom: 130px; }
-  .vshell-fs .vshell-nav-actions { display: none; }
-  /* feed 页自身滚动容器：高度减去底部工具条，最后一张卡不被遮挡 */
+  .vshell .vshell-nav-dock .vshell-nav-dock-btn .codicon { font-size: 19px; }
+  .vshell .vshell-nav-dock .vshell-nav-dock-btn:hover {
+    background: rgba(56, 56, 56, 0.78);
+  }
+  .vshell .vshell-nav-dock .vshell-nav-dock-btn:active {
+    background: rgba(72, 72, 72, 0.86);
+  }
+  .vshell.theme-light .vshell-nav-bottombar {
+    background: rgba(255, 255, 255, 0.68);
+    border-color: rgba(0, 0, 0, 0.08);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.18), 0 2px 8px rgba(0, 0, 0, 0.1);
+  }
+  /* 圆钮浅色主题：与浅色导航条同一套值 */
+  .vshell.theme-light .vshell-nav-dock .vshell-nav-dock-btn {
+    background: rgba(255, 255, 255, 0.68);
+    border-color: rgba(0, 0, 0, 0.08);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.18), 0 2px 8px rgba(0, 0, 0, 0.1);
+  }
+  .vshell.theme-light .vshell-nav-dock .vshell-nav-dock-btn:hover {
+    background: rgba(255, 255, 255, 0.88);
+  }
+  .vshell .vshell-nav-pill-item {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 1px;
+    height: 100%;
+    border-radius: 23px;
+    color: var(--vscode-descriptionForeground);
+    font-size: 10px;
+    text-decoration: none;
+    -webkit-tap-highlight-color: transparent;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+  .vshell .vshell-nav-pill-item .codicon { font-size: 19px; }
+  /* v0.6.204 用户需求：「高亮在导航条内各个按钮切换时，要有动画」——
+     高亮背景改由**滑动指示器** .vshell-nav-pill-ind 绘制（切页时用 transform/width
+     过渡从旧按钮滑到新按钮）；条目自身只负责文字/图标颜色 → 背景透明，
+     否则会「瞬间跳一格 + 指示器再滑过去」双重高亮。 */
+  .vshell .vshell-nav-pill-item.is-active {
+    color: var(--vscode-foreground);
+    background: transparent;
+  }
+  .vshell.theme-light .vshell-nav-pill-item.is-active {
+    background: transparent;
+  }
+  /* 滑动指示器：**当前高亮按钮的子元素**（inset:0）→ 尺寸/圆角自动与按钮同套
+     （条 padding 6px、高 58 → 按钮高 46、圆角 23），静止态也永远对齐（不需要 JS
+     重算）；切页时 JS 用 FLIP（transform/width 反向补偿 → 清空）滑过去。
+     z-index:-1 让图标/文字画在它上面（按钮是相对定位的层叠上下文）。 */
+  .vshell .vshell-nav-pill-ind {
+    position: absolute;
+    inset: 0;
+    border-radius: 23px;
+    background: rgba(255, 255, 255, 0.10);
+    opacity: 1;
+    pointer-events: none;
+    z-index: -1;
+    transition: transform 260ms cubic-bezier(0.4, 0, 0.2, 1),
+      width 260ms cubic-bezier(0.4, 0, 0.2, 1), opacity 160ms ease;
+  }
+  .vshell.theme-light .vshell-nav-pill-ind { background: rgba(0, 0, 0, 0.07); }
+  .vshell .vshell-nav-pill-ind.is-hidden { opacity: 0; }
+  /* 「直接就位」（首帧/窗口尺寸变化）不用类开关，而是 JS 在同任务内临时写 inline
+     `transition:none` → 强制回流 → 立刻还原（navbar.js movePillIndicator）——
+     类开关一旦残留会把**后续滑动也一起关掉**，高亮就变成一格一格瞬跳。 */
+  /* 条目抬到指示器之上（绝对定位元素默认画在静态内容之上，会盖住文字/图标） */
+  .vshell .vshell-nav-pill-item { position: relative; z-index: 1; }
+  /* 悬浮底栏让位：左栏归零（浮动条不占布局）、内容/FAB/动作列/toast/全屏 */
+  .vshell-outlet { padding-left: 0; padding-bottom: 96px; }
+  .vshell-outlet:has(.vshell-feed) { padding-left: 0; }
+  .vshell-fab { bottom: 96px; }
+  .vshell-feed-actions { bottom: 104px; }
+  .vshell-toast-host { bottom: 148px; }
+  .vshell-fs .vshell-nav-dock { display: none; }   /* v0.6.198：全屏连圆钮一起收 */
+  /* 设置页重设计（v0.6.152）：窄屏单列 + 行内控件允许换行（数据源行动作
+     按钮、分段控件在窄屏不与标签抢宽度） */
+  .vshell-settings-grid { grid-template-columns: 1fr; padding-bottom: 16px; }
+  .vshell-set-row { flex-wrap: wrap; }
+  .vshell-src-card { flex: 1 1 140px; }
+  /* feed 页自身滚动容器：v0.6.139 起底栏是**浮动**胶囊（覆盖在内容之上），
+     故不再为它扣高度——滑屏回到满高（抖音式），底部留白由动作列让位承担 */
   .vshell-page-watchlist:has(.vshell-feed),
   .vshell-page-home:has(.vshell-feed),
   .vshell-page-search:has(.vshell-feed),
   .vshell-page-blacklist:has(.vshell-feed),
-  .vshell-page-searchtags:has(.vshell-feed) {
-    height: calc(100dvh - 108px);
+  .vshell-page-local:has(.vshell-feed),
+  .vshell-page-searchtags:has(.vshell-feed),
+  .vshell-page-feedview:has(.vshell-feed) {
+    height: calc(100dvh - 56px);
   }
   .vshell-navbar {
     padding: 8px 10px;
@@ -149,6 +398,20 @@
   .vshell-detail-related-thumb {
     width: 128px;
   }
+  /* v0.6.105 用户需求：移动端视频详情页的播放器卡片**去圆角**（视频区四角直角，
+     与手机原生播放器一致）；桌面档（>768px）保持 12px 圆角不变。
+     v0.6.162 曾按用户笔误改回 12px，v0.6.163 按用户澄清恢复本规则。
+     ⚠ 只改卡片不够：真正画圆角的是内层播放器根节点（components.css:1199
+     `.vshell-player { border-radius: 10px }`，三种视口实测都是 10px），
+     必须一并置 0——否则卡片直角 + 播放器圆角，肉眼看仍是圆角。 */
+  .vshell-detail-player-card,
+  .vshell-detail-player-card .vshell-player {
+    border-radius: 0;
+  }
+  /* v0.6.163：窄屏顶栏顺序 = 布局(3) → 搜索(2) → 详情↔抖音刷 切换(4，最右) */
+  .vshell-nav-cross {
+    order: 4;
+  }
   .vshell-dl-thumb {
     width: 88px;
     height: 50px;
@@ -156,14 +419,16 @@
   .vshell-downloads-controls {
     gap: 8px;
   }
+  /* v0.6.139：底部是**浮动胶囊**（高 58 + 离底 14 = 占 72px），
+     窄屏档的让位值必须抬到胶囊之上，否则动作列/FAB 被胶囊压住 */
   .vshell-feed-actions {
     right: 6px;
-    bottom: 48px;
+    bottom: 92px;
     gap: 12px;
   }
   .vshell-fab {
     right: 14px;
-    bottom: 14px;
+    bottom: 88px;
   }
   .vshell-page-head {
     flex-wrap: wrap;
@@ -245,4 +510,55 @@
   .vsc-video-shade {
     opacity: 1;
   }
+}
+
+/* ============================================================
+ * v0.6.170 用户需求：抖音刷页的**播放区做成圆角卡片**
+ *  - 高度与左侧栏等高（侧栏几何：top = 56px + gap、bottom = gap）
+ *  - 与左侧栏的距离 = 设置里的「卡片间距」（--vshell-card-gap）
+ *  放在本文件最后：与 pages.css 的 .vshell-outlet:has(.vshell-feed) 同特指度
+ *  （0,2,0），靠「后加载者胜」覆盖；右侧同样留一个间距，卡片左右对称。
+ * ============================================================ */
+@media (min-width: 769px) {
+  .vshell-outlet:has(.vshell-page-feedview) {
+    padding: calc(56px + var(--vshell-card-gap, 6px)) var(--vshell-card-gap, 6px) var(--vshell-card-gap, 6px) calc(168px + 2 * var(--vshell-card-gap, 6px));
+  }
+  body.vshell-rail-narrow .vshell-outlet:has(.vshell-page-feedview) {
+    padding-left: calc(56px + 2 * var(--vshell-card-gap, 6px));
+  }
+  .vshell-page-feedview:has(.vshell-feed) {
+    height: calc(100dvh - 56px - 2 * var(--vshell-card-gap, 6px));
+    border: 1px solid var(--vscode-sideBar-border, var(--vscode-panel-border, transparent));
+    border-radius: var(--vscode-cornerRadius-large);
+    background: var(--vscode-surface-background, #181818);
+    box-shadow: var(--vscode-shadow-lg);
+    overflow: hidden;                    /* 视频四角被卡片圆角裁切 */
+  }
+}
+/* v0.6.201/204「减少动态效果」：导航栏按钮收放 + 底栏高亮滑动指示器
+   （必须放在本文件末尾：它们的规则定义在上面 ≤768px 块里，同权重下靠源序压过） */
+@media (prefers-reduced-motion: reduce) {
+  .vshell .vshell-nav-dock .vshell-nav-dock-btn,
+  .vshell .vshell-nav-pill-ind,
+  .vshell .vshell-nav-hist,
+  .vshell .vshell-nav-btn { transition: none; }
+}
+/* ============================================================
+ * v0.6.253 用户需求：「移动端进入抖音刷模式要隐藏导航栏」
+ *  - 隐藏**底部导航胶囊**（.vshell-nav-bottombar：主页/待看/角色/我的）——
+ *    实测移动端刷页里它在 y=772、296×58，正压在视频上；
+ *  - 隐藏仅在有视频墙时出现的左圆钮（卡片布局）——刷页本来就 .is-nav-hidden；
+ *  - **保留右圆钮**：#/feed 上它是「视频详情」，是刷页唯一的出口，藏了会困住用户；
+ *  - 顶栏（.vshell-navbar，含搜索框/窗口三键）不动，用户可在此切页；
+ *  - 胶囊消失后 dock 只剩一颗圆钮 → justify-content:flex-end 让它留在右下原位；
+ *  - 顺手回收 .vshell-outlet 的 96px 底栏留白（feed 页自身是 100dvh-56px 定高，
+ *    留白只会在滚到底时露出空档）。
+ *  放在文件末尾：与前面 ≤768px 块的规则同权重，靠源序生效。
+ * ============================================================ */
+@media (max-width: 768px) {
+  .vshell:has(.vshell-page-feedview) .vshell-nav-bottombar { display: none; }
+  .vshell:has(.vshell-page-feedview) .vshell-nav-dock { justify-content: flex-end; }
+  .vshell:has(.vshell-page-feedview) .vshell-nav-dock > .vshell-nav-dock-btn:first-child { margin-right: 0; }
+  .vshell:has(.vshell-page-feedview) .vshell-nav-dock > .vshell-nav-dock-btn:last-child { margin-left: 0; }
+  .vshell:has(.vshell-page-feedview) .vshell-outlet { padding-bottom: 0; }
 }

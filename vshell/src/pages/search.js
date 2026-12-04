@@ -45,8 +45,61 @@
     page.appendChild(loadingEl);
     outlet.appendChild(page);
 
+    /** v0.6.228：当前搜索源 id（健康状态查询用） */
+    function srcId() {
+      return (adapter && adapter.meta && adapter.meta.id)
+        || (V.multisource && V.multisource.primary ? V.multisource.primary() : '')
+        || '';
+    }
+
+    /** v0.6.228：搜索请求硬超时（源不可达时适配器要烧满调用预算 ~20s，
+     *  期间页面只有一个转圈且没有任何说明）。超时按失败处理 → 明确文案 + 重试。 */
+    var SEARCH_DEADLINE = 15000;
+    function searchWithDeadline(page) {
+      return Promise.race([
+        Promise.resolve().then(function () { return adapter.search(q, page); }),
+        new Promise(function (_, rej) {
+          setTimeout(function () {
+            rej(new Error('搜索请求超时（' + (SEARCH_DEADLINE / 1000) + ' 秒无响应）'));
+          }, SEARCH_DEADLINE);
+        }),
+      ]);
+    }
+
+    /** v0.6.228：重试 = 清空结果从第 1 页重来（源恢复后用户可自助重试） */
+    function retrySearch() {
+      if (state.done) return;
+      state.items = [];
+      state.pn = 1;
+      state.hasMore = true;
+      state.loading = false;
+      wallHost.innerHTML = '';
+      load();
+    }
+
+    function retryBtn() {
+      return V.utils.el('button', {
+        className: 'vshell-btn vshell-btn-secondary vshell-src-retry',
+        type: 'button', onclick: retrySearch,
+      }, '重试');
+    }
+
+    /** v0.6.228 用户报「搜索好像也搜不出东西」：源不可达时 0 结果会被当成
+     *  「没有找到相关视频」（静默假空）。源判定为 down → 改为说明原因 + 重试；
+     *  失败类空态（超时/异常）一律附「重试」。 */
+    function emptyOrDown(fallback, opts) {
+      opts = opts || {};
+      var sid = srcId();
+      var down = !!(V.sourceHealth && V.sourceHealth.isDown && V.sourceHealth.isDown(sid));
+      if (down && V.sourceHealth.emptyState) {
+        return V.sourceHealth.emptyState(sid, fallback, retrySearch);
+      }
+      return V.wall.empty(fallback, opts.icon || 'codicon-search', opts.retry ? retryBtn() : null);
+    }
+
     /** 拉下一页（墙 sentinel 与 feed 滑底共用）；返回 {items,start} | null */
     function fetchNext() {
+
       if (state.loading || !state.hasMore || state.done) return Promise.resolve(null);
       state.loading = true;
       loadingEl.hidden = false;
@@ -61,11 +114,20 @@
         return Promise.resolve(null);
       }
       // v0.5.7：插件 adapter 可能同步抛——Promise.resolve() 包裹变异步 reject
-      return Promise.resolve().then(function () {
-        return adapter.search(q, state.pn);
-      }).then(function (res) {
+      return searchWithDeadline(state.pn).then(function (res) {
         if (state.done) return null;
-        var items = V.blacklist ? V.blacklist.filter(res.items) : res.items;
+        // v0.6.117 修复 B5：搜索结果必须盖章归属源——旧实现不写 sourceId，连带
+        // 五处失效：①不参与聚合折叠（要求 it.sourceId）②hotUpdateStats 匹配不上
+        // ③黑名单/观看历史按主源误判 ④卡片 data-src 为空使「未激活源置灰」失效
+        // ⑤scheduleScan 拒绝。本地条目有 local 标记且 id 自带 'local:'，不盖章。
+        var sid = (adapter && adapter.meta && adapter.meta.id) || null;
+        var raw = res.items || [];
+        if (sid) {
+          raw.forEach(function (it) {
+            if (it && it.id && !it.local && !it.sourceId) it.sourceId = sid;
+          });
+        }
+        var items = V.blacklist ? V.blacklist.filter(raw) : raw;
         // v0.5.6 第十二轮需求 2：本地视频参与搜索（标题命中；首页前置）
         if (state.pn === 1 && V.localVideos && V.localVideos.search && q) {
           items = V.localVideos.search(q).concat(items);
@@ -95,7 +157,8 @@
         loadingEl.hidden = true;
         if (!state.items.length) {
           wallHost.innerHTML = '';
-          wallHost.appendChild(V.wall.empty('搜索失败：' + e.message, 'codicon-error'));
+          wallHost.appendChild(emptyOrDown('搜索失败：' + ((e && e.message) ? e.message : e),
+            { icon: 'codicon-error', retry: true }));
         }
         return null;
       });
@@ -119,7 +182,7 @@
     function renderWall() {
       wallHost.innerHTML = '';
       if (!state.items.length && !state.loading) {
-        wallHost.appendChild(V.wall.empty('没有找到与「' + q + '」相关的视频', 'codicon-search'));
+        wallHost.appendChild(emptyOrDown('没有找到与「' + q + '」相关的视频'));
         return;
       }
       wallHost.appendChild(V.wall.grid(state.items));
@@ -132,7 +195,7 @@
     // ---- 刷视图 ----
     function renderFeed() {      wallHost.innerHTML = '';
       if (!state.items.length) {
-        wallHost.appendChild(V.wall.empty('没有找到与「' + q + '」相关的视频', 'codicon-search'));
+        wallHost.appendChild(emptyOrDown('没有找到与「' + q + '」相关的视频'));
         return;
       }
       feedInst = V.feed.mount(wallHost, {

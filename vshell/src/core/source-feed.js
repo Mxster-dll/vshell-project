@@ -27,6 +27,17 @@
   var DEF_THRESHOLD = 10;
   var DEF_BATCH = 10;
   var MAX_PULL_PAGES = 8;   // 单次预取最多拉页数（防死循环）
+  // v0.6.229：缓存分片里的 hasMore:false 原先被当作**永久判决**（loadCache 直接
+  // 采信 → init() 的 prefetch() 在 `if (done || !hasMore) return` 处短路）——
+  // 站点故障期/异常响应写下的残片会让该 feed 再也拉不到新内容，只有「空缓存」
+  // 才自愈。实测角色页「台北娜娜」：「娜娜」关键词的 17c 分片 24 条、91n 分片
+  // **1 条**，线上实时搜索却仍有大量命中（17c 每页 9-16 条、91n 4 页共 32 条）
+  // → 角色页几乎只剩 kkav（用户提问「为什么角色页只有 kkav 的视频」）。
+  // 三重不信任：①条数不足一批（残片）②无 exhaustedAt 字段（旧版分片，一次性
+  // 重验）③耗尽声明超过 TTL（源内容会变，判决不该永久有效）。
+  var EXHAUST_TTL = 6 * 60 * 60 * 1000;   // 耗尽声明有效期 6 小时
+  var EXHAUST_SMALL_TTL = 10 * 60 * 1000; // 残片（条数 < 一批）的耗尽声明只信 10 分钟
+  var MIN_TRUST_ITEMS = 10;               // 少于一批的「已耗尽」视为残片
 
   /**
    * create(opts) → feed 实例
@@ -46,6 +57,10 @@
    *   isDone()      → bool（hasMore=false 且 size=0）
    *   ready()       → Promise<bool>（队列非空或确定无更多则 resolve true/false；
    *                    否则触发/等待预取）
+   *   refresh(opt)  → Promise<bool>（v0.6.229：解除「已耗尽」判决重拉；
+   *                    {hard:true} 丢弃历史，等于清空该分片重拉）
+   *   refilter()    → number（v0.6.231：用当前 filter 重滤已取到的条目，
+   *                    返回剔除条数——词表/黑名单变更后立刻下架旧条目）
    *   destroy()
    */
   function create(opts) {
@@ -62,6 +77,7 @@
     var seenMap = {};       // id → item（全部已拿过，去重用）
     var cursor = 1;         // 下次网络页码
     var hasMore = true;
+    var exhaustedAt = 0;    // v0.6.229：判定「源已耗尽」的时刻（0 = 未耗尽/未声明）
     var loading = false;
     var done = false;       // hasMore=false 且 queue 空
     var destroyed = false;
@@ -147,11 +163,22 @@
         });
         if (typeof c.hasMore === 'boolean') {
           hasMore = c.hasMore;
+          exhaustedAt = Number(c.exhaustedAt) || 0;
           // v0.6.0 自愈：空 items + hasMore:false 是坏缓存——adapter 未就绪时
           // fetchFn 返回 {items:[],hasMore:false} 被误判为「源已耗尽」持久化，
           // 之后 prefetch() 因 hasMore=false 短路永不拉取 → 主页永久空态。
           // 空缓存不信任「已耗尽」，强制 hasMore=true 让 init 的 prefetch 重试。
           if (!history.length && !hasMore) hasMore = true;
+          // v0.6.229：再加三重不信任 → 重新验证（解除后 init() 的 prefetch()
+          // 会从 page 1 增量拉取补齐）：
+          //   ①无 exhaustedAt（旧版分片，age=Infinity）②残片（条数 < 一批，
+          //   只信 10 分钟）③耗尽声明超过 6 小时（源内容会变，判决不该永久）。
+          var age = exhaustedAt ? (Date.now() - exhaustedAt) : Infinity;
+          var ttl = history.length < MIN_TRUST_ITEMS ? EXHAUST_SMALL_TTL : EXHAUST_TTL;
+          if (!hasMore && age > ttl) {
+            hasMore = true;
+            exhaustedAt = 0;
+          }
         }
       }
       queue = history.slice();
@@ -165,6 +192,8 @@
           baseUrl: baseUrl,
           items: relItems,
           hasMore: hasMore,
+          // v0.6.229：耗尽声明带时间戳 —— 无此字段（旧版分片）即视为待重验
+          exhaustedAt: hasMore ? 0 : (exhaustedAt || Date.now()),
           savedAt: Date.now(),
         });
         // v0.6.23 每源视频 id 表：预览拉取到即写（stat 无条件更新、静态
@@ -179,9 +208,17 @@
 
     /** 拉一页：返回是否拉到净新增；depth = 已拉页数（防死循环——源返回
      *  相同数据（分页失效）或内容恰好全 seen 时，净新增恒 0、hasMore 恒
-     *  true → 无限拉页。超过 MAX_PULL_PAGES 页强制停止本轮预取）。 */
-    function pullOne(depth) {
+     *  true → 无限拉页。超过 MAX_PULL_PAGES 页强制停止本轮预取）。
+     *
+     *  ★v0.6.229 修：原实现递归翻页时 `netNew/fresh` 是**本次调用的局部变量**，
+     *  归并只在终止那一页发生 ⇒ 前面几页的条目全被丢掉（但 id 已写进 seenMap
+     *  「已见过」，本轮及后续都当净新增=0 永不补回）。kkav 每页关键词命中 ≥10
+     *  条（立即归并）所以缓存能长到 187 条；17c/91n 每页只命中 7-9 条 → 条目
+     *  被丢光，只剩最后一页 —— 这就是「角色页只有 kkav 的视频」的真正原因。
+     *  现在用 acc 跨页累积，整轮结束（凑满 batch / 源耗尽 / 页数上限）才归并一次。 */
+    function pullOne(depth, acc) {
       depth = depth || 0;
+      acc = acc || { netNew: [], fresh: [], freshSeen: {} };
       if (destroyed || done) return Promise.resolve(null);
       var fn = opts.fetchFn;
       if (typeof fn !== 'function') {
@@ -190,7 +227,7 @@
       }
       if (depth >= MAX_PULL_PAGES) {
         // 连续多页无净新增：保留 hasMore（下次滚动再试），强制停止
-        if (depth > 0) mergeAndPersist([], []);   // 无新增也持久化 hasMore 态
+        if (depth > 0) mergeAndPersist(acc.netNew, acc.fresh);   // 无新增也持久化 hasMore 态
         return Promise.resolve(null);
       }
       return Promise.resolve().then(function () {
@@ -200,27 +237,27 @@
         if (typeof res.baseUrl === 'string' && res.baseUrl) baseUrl = res.baseUrl;
         var items = opts.filter ? opts.filter(res.items || []) : (res.items || []);
         if (!baseUrl) baseUrl = extractBaseUrl(items);   // 自动提取当前域名
-        var netNew = [];
-        var fresh = [];
-        var freshSeen = {};
         (items || []).forEach(function (it) {
           if (!it || !it.id) return;
           it.sourceId = it.sourceId || srcId;
           var k = String(it.id);
           var existed = !!seenMap[k];
           seenMap[k] = it;               // 交集 → 字段刷新（新数据覆盖旧字段）
-          if (!existed) netNew.push(it); // 净新增
-          if (!freshSeen[k]) { freshSeen[k] = true; fresh.push(it); }
+          if (!existed) acc.netNew.push(it);   // 净新增（跨页累积）
+          if (!acc.freshSeen[k]) { acc.freshSeen[k] = true; acc.fresh.push(it); }
         });
         cursor++;
         hasMore = !!res.hasMore;
-        if (netNew.length >= batch || !hasMore) {
-          return mergeAndPersist(netNew, fresh);
+        exhaustedAt = hasMore ? 0 : Date.now();   // v0.6.229：记录耗尽时刻
+        if (acc.netNew.length >= batch || !hasMore) {
+          return mergeAndPersist(acc.netNew, acc.fresh);
         }
-        // 净新增不足 → 继续拉下一页
-        return pullOne(depth + 1);
+        // 净新增不足 → 继续拉下一页（累积器带上，见函数头注释）
+        return pullOne(depth + 1, acc);
       }).catch(function () {
-        // 拉取失败：cursor 不递增，保留重试（下次 take/ready 再触发）
+        // 拉取失败：cursor 不递增，保留重试（下次 take/ready 再触发）。
+        // 已拉到手的部分（acc）不能丢——归并后再返回（失败页不递增 cursor）。
+        if (acc.netNew.length || acc.fresh.length) mergeAndPersist(acc.netNew, acc.fresh);
         return null;
       });
     }
@@ -322,6 +359,47 @@
       return Promise.resolve(history.length);
     }
 
+    /** 按当前 opts.filter 重新过滤**已取到**的条目（v0.6.231）：
+     *  关键词/独立词排除/黑名单等规则变更后，history 与 queue 里的旧条目必须
+     *  立刻下架——否则页面只是重渲染，仍会显示已被排除的视频（用户反馈
+     *  「加了独立词排除，但包含该词的视频还在」）。返回被剔除的条数。 */
+    function refilter() {
+      var f = opts.filter;
+      if (typeof f !== 'function') return 0;
+      function pass(it) {
+        try { var r = f([it]); return !!(r && r.length); } catch (e) { return true; }
+      }
+      var removed = 0;
+      history = history.filter(function (it) {
+        if (pass(it)) return true;
+        delete seenMap[String(it.id)];   // 规则改回时还能重新取到
+        removed++;
+        return false;
+      });
+      queue = queue.filter(pass);
+      if (removed) persist();
+      return removed;
+    }
+
+    /** 主动重拉（v0.6.229，用户提问「角色页只有 kkav」后新增）：
+     *  {hard:true} 连历史一起丢（等于清空该分片重拉），否则只解除「已耗尽」
+     *  判决并从 page 1 增量拉取。返回 Promise<bool>（是否有净新增）。 */
+    function refresh(opt) {
+      if (destroyed) return Promise.resolve(false);
+      opt = opt || {};
+      if (opt.hard) {
+        history = [];
+        queue = [];
+        seenMap = {};
+        baseUrl = '';
+      }
+      cursor = 1;
+      hasMore = true;
+      done = false;
+      exhaustedAt = 0;
+      return prefetch();
+    }
+
     function destroy() {
       destroyed = true;
       inflight = null;
@@ -336,6 +414,9 @@
       ready: ready,
       /** 最新合并结果快照（history，最新在前）——onData 热更新用 */
       items: function () { return history.slice(); },
+      refresh: refresh,
+      refilter: refilter,
+      exhaustedAt: function () { return exhaustedAt; },
       destroy: destroy,
     };
   }

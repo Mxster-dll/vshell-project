@@ -5,7 +5,8 @@
  *   媒体区 16:9 = 链接（点击整图跳详情，a.vsc-video-media）：
  *     video 悬停预览 + shade 反向压暗 + 时长徽章 +
  *     悬停浮层「收藏♥左上 / 待看+右上」+ 静音钮右下 +
- *     播放/弹幕 icon+数字左下（学 bilibili，悬停隐藏）+ 播放进度条
+ *     数据源名+播放/弹幕 icon+数字左下（v0.6.189：播放量退役后该位置
+ *     改显示**所属数据源**；学 bilibili 悬停隐藏）+ 播放进度条
  *   文字区（标题两行截断 + meta 两端：UP名(icon+名字)左 / 日期右，
  *     meta 相对卡片底部固定，不随标题高度漂移）
  * 行为：
@@ -25,6 +26,31 @@
 (function () {
   'use strict';
   var V = window.VShell = window.VShell || {};
+
+  /* ---- v0.6.245：同一视频的多张卡（墙卡 ↔ 代表作滚动排卡）状态同步 ----
+   * 收藏/待看状态按 (源,id) 存在 V.saved（组卡按 'grp' 桶 + 组 id），**状态本身
+   * 是全局的**，但圆点/悬停按钮是**每张卡各自的 DOM**，原先只有被点的那张卡
+   * 调 syncMarks() → 另一张（代表作滚动排、镜像卡）停在旧圆点，直到重建才刷新
+   * （用户报告：「点原卡片的收藏、待看，代表作卡片圆点不动；反过来也一样」）。
+   * 现在由 V.saved 的 'change' 事件统一驱动：按 data-id（组卡 = 组 id、普通卡
+   * = 真实 id，正是 V.saved 的查询键）找回全部同视频卡，各自重算。 */
+  var markSubbed = false;
+  function ensureMarkSync() {
+    if (markSubbed || !V.saved || typeof V.saved.on !== 'function') return;
+    markSubbed = true;
+    V.saved.on(function (data, info) {
+      // 只有收藏/待看需要同步（face/absorb/source 由各自页面处理）
+      if (!info || !info.id) return;
+      if (info.kind !== 'watch' && info.kind !== 'fav') return;
+      var nodes = document.querySelectorAll('.vsc-video-card');
+      for (var i = 0; i < nodes.length; i++) {
+        if (nodes[i].getAttribute('data-id') !== info.id) continue;
+        if (typeof nodes[i].__syncMarks === 'function') {
+          try { nodes[i].__syncMarks(); } catch (e) { /* noop */ }
+        }
+      }
+    });
+  }
 
   /** 卡片：item = { id, title, pic, duration, owner, stat }
    *  opts.layout：'cover' → 封面布局（图片占满卡片、标题浮封面顶部、
@@ -53,7 +79,11 @@
     if (V.aggregations) {
       if (V.aggregations.isGroupId(item.id)) {
         grp = V.aggregations.getGroup(item.id);
-      } else if (item.sourceId && item.sourceId !== 'local') {
+      } else if (item.sourceId) {
+        // v0.6.224：原先排除 sourceId==='local'（未分组本地源）——于是「下载到
+        // 未分组」的本地副本虽然是组成员，却渲染成普通本地卡，同组的在线成员
+        // 又各自出一张 → 同一视频两张卡。现与 local-private 一致：组成员一律
+        // 出组卡（组角标 + 聚合 N 个视频 + 进组详情）。
         grp = V.aggregations.groupOf(item.sourceId, item.id);
       }
     }
@@ -65,13 +95,16 @@
       // 用户看到「什么视频都有、还有未启用数据源的视频」。
       item = {
         id: _gid,
-        title: item.title || grp.title,
-        pic: item.pic || grp.cover,
-        cover: item.cover || grp.cover,
+        // v0.6.258：用户在详情页「设置」里显式改过标题/封面（customTitle/customCover）
+        // 时，组卡用**组自己的**值；否则沿用 v0.6.58 的「显示触发成员」行为。
+        title: (grp.customTitle && grp.title) ? grp.title : (item.title || grp.title),
+        pic: (grp.customCover && grp.cover) ? grp.cover : (item.pic || grp.cover),
+        cover: (grp.customCover && grp.cover) ? grp.cover : (item.cover || grp.cover),
         duration: item.duration,
         owner: item.owner,
         stat: item.stat,
-        sourceId: item.sourceId || grp.coverSrc,
+        // 自定封面来自被选中的那个成员 → 图源也随之切换（解密/拼 baseUrl 都对）
+        sourceId: (grp.customCover && grp.coverSrc) ? grp.coverSrc : (item.sourceId || grp.coverSrc),
         _grp: true,
         _gid: _gid,
       };
@@ -82,7 +115,8 @@
     var isWatch = saved.isWatch(item.id, item.sourceId);
     var isFav = saved.isFav(item.id, item.sourceId);
     // v0.2.0 观看历史：看过（连续播放满 5s）的卡片背景 #181818，未看过 #1f1f1f
-    var watched = !!(V.watched && V.watched.isWatched(item.id));
+    // v0.6.117 修复 B4：按条目归属源查观看记录（旧实现查「当前源」桶）
+    var watched = !!(V.watched && V.watched.isWatched(item.id, item.sourceId));
 
     var card = V.utils.el('article', {
       className: 'vsc-video-card' + (watched ? ' is-watched' : ''),
@@ -109,7 +143,9 @@
     });
     var video = V.utils.el('video', {
       className: 'vsc-video',
-      poster: item.pic || item.cover || '',
+      // v0.6.236：poster 走 absPic——缓存分片里的根相对路径必须补主机，
+      // 否则无解密器的源（kkav 等）直接把 /data/cover/… 当页面相对路径 → 404 黑卡
+      poster: absPic(picSrcHint(item, grp), item.pic || item.cover || ''),
       muted: '',
       playsinline: '',
       preload: 'metadata',
@@ -124,26 +160,150 @@
     video.muted = true;
     // 通用封面兜底（v0.6.5 提升到解密分支外）：解密失败（auth_key 过期/域名
     // 失效 403）→ 详情接口刷新 pic（新 auth_key）；仍失败 → 渐变占位不黑。
+    // v0.6.217（用户报「主页 17c/91n 都是黑色封面」）：详情刷新**必须有超时**。
+    // 91n/17c 的 API 阶梯是 ATTEMPT_TIMEOUTS=[5000,6000,8000,10000,12000] + 入口
+    // 切换，一次 getVideoDetail 可挂 40s+；而卡片此刻已 removeAttribute('poster')
+    // ⇒ 整段时间「无 poster 且无占位层」= 空媒体区（暗色主题下就是黑封面）。
+    // 实测 v0.6.216 主页 72 卡里 26 张如此（17c 10 / 91n 16）。
+    var DETAIL_TIMEOUT = 8000;
     function refreshCover() {
       var ad;
       try { ad = V.siteAdapters.adapterFor(item.sourceId); } catch (e) { ad = null; }
       if (!ad || typeof ad.getVideoDetail !== 'function') { showCoverPlaceholder(); return; }
-      ad.getVideoDetail(item.id).then(function (d) {
+      var settled = false;
+      var timer = setTimeout(function () {
+        if (settled) return;
+        settled = true;
+        showCoverPlaceholder();   // 超时按硬失败处理（占位 + 首帧兜底 + 退避重试）
+      }, DETAIL_TIMEOUT);
+      function done(d) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
         if (d && d.pic && d.pic !== _raw) {
           video.poster = d.pic;   // 17c 详情 pic 为解密后 blob
+          // v0.6.194：**回填 poster 就必须撤占位层**——占位层是不透明渐变
+          // （inset:0 / opacity:1 / z-index:1），只设 poster 不移除它 = 用户
+          // 看到「明明拿到封面却还是占位」（本地导入热更新同款缺陷）
+          clearCoverPlaceholder();
           if (d.pic.indexOf('blob:') === 0) return;
         }
         showCoverPlaceholder();
-      }).catch(showCoverPlaceholder);
+      }
+      ad.getVideoDetail(item.id).then(done, function () { done(null); });
     }
     function showCoverPlaceholder() {
-      if (card.classList.contains('is-local-nocover')) return;
-      card.classList.add('is-local-nocover');
-      if (!placeholder) {
-        placeholder = V.utils.el('span', { className: 'vsc-video-placeholder' },
-          V.utils.el('span', { className: 'codicon codicon-file-media' }));
-        media.appendChild(placeholder);
+      showSoftPlaceholder();
+      requestFallbackCover();   // v0.6.216：先从视频流抓首帧兜底（有缓存则立即回填）
+      scheduleCoverRetry();   // v0.6.113：占位不再等于永久黑（见下）
+    }
+    // ---- v0.6.217 过渡态占位（软）----
+    // 解密/详情还在飞时先亮出占位层：**只插层**，不排重试、不抓首帧
+    //（避免给「马上就会成功」的封面白拉一路视频流）。封面到达时
+    // clearCoverPlaceholder() 自动撤掉（applyCover 内已接）。
+    var SOFT_PLACEHOLDER_DELAY = 1200;
+    var softTimer = null;
+    function armSoftPlaceholder() {
+      if (softTimer) clearTimeout(softTimer);
+      softTimer = setTimeout(function () {
+        softTimer = null;
+        showSoftPlaceholder();
+      }, SOFT_PLACEHOLDER_DELAY);
+    }
+    function disarmSoftPlaceholder() {
+      if (softTimer) { clearTimeout(softTimer); softTimer = null; }
+    }
+    function showSoftPlaceholder() {
+      if (!card.classList.contains('is-local-nocover')) {
+        card.classList.add('is-local-nocover');
+        if (!placeholder) {
+          placeholder = V.utils.el('span', { className: 'vsc-video-placeholder' },
+            V.utils.el('span', { className: 'codicon codicon-file-media' }));
+          media.appendChild(placeholder);
+        }
       }
+    }
+    // v0.6.216 用户裁定：封面在站点/CDN 侧取不到的卡，用**视频首帧**兜底
+    //（只对可见卡、每页限量、结果缓存；详见 core/coverfallback.js）。
+    // 每次进占位都调一次：命中缓存会立刻回填，未命中才占配额。
+    function requestFallbackCover() {
+      try {
+        if (!V.coverFallback || typeof V.coverFallback.request !== 'function') return;
+        V.coverFallback.request(item, function (u) { if (u) applyCover(u); }, null, card);
+      } catch (e) { /* noop */ }
+    }
+    // ---- v0.6.113 封面自动重试（用户需求：失败一次不再永久黑）----
+    // 背景：封面可能因网络抖动 / auth_key 过期一次性失败，旧实现直接打占位
+    // 且**永不回填**（用户看到「卡片一直黑」）。这里按 2.5s / 8s / 20s 有界
+    // 退避重试：优先重跑封面解密（原生 fetch 拉 CDN，成本低），无解密器时
+    // 才回落到详情接口刷新（refreshCover）；成功后热更新 poster 并撤占位。
+    // 卡片已被移除/重渲染（!isConnected）时不再重试，避免无谓请求。
+    var COVER_RETRY_DELAYS = [2500, 8000, 20000];
+    var coverRetryIdx = 0;
+    var coverRetryTimer = null;
+    // v0.6.217：退避用尽 ≠ 永久放弃。应用侧 `registerPicDecryptor` 包装有
+    // PIC_FAIL_TTL=60000 硬失败冷却（同 URL 60s 内直接短路返回 ''），而
+    // COVER_RETRY_DELAYS 三轮合计仅 30.5s ⇒ 全部落在冷却窗口内、等于白试。
+    // 故再加 COVER_RETRY_ROUNDS 轮「长间隔」重试（90s > 冷却），总时长约 4 分钟，
+    // 站点/CDN 抖动恢复后卡片能自愈出封面。
+    var COVER_RETRY_ROUNDS = 2;
+    var COVER_RETRY_ROUND_GAP = 90000;
+    var coverRetryRound = 0;
+    function clearCoverPlaceholder() {
+      if (!card.classList.contains('is-local-nocover')) return;
+      card.classList.remove('is-local-nocover');
+      if (placeholder && placeholder.parentNode) placeholder.remove();
+      placeholder = null;
+    }
+    function applyCover(u) {
+      if (!u) return false;
+      disarmSoftPlaceholder();
+      video.poster = u;
+      clearCoverPlaceholder();
+      return true;
+    }
+    function attemptCoverReload() {
+      if (!card.isConnected) return;
+      var dec = null;
+      try {
+        if (!item._grp && item.pic && item.sourceId && V.siteAdapters
+            && V.siteAdapters.picDecryptorFor) {
+          dec = V.siteAdapters.picDecryptorFor(item.sourceId);
+        }
+      } catch (e) { dec = null; }
+      function onRetryFail() {
+        // 退避用尽 → 回落详情接口刷新（失败会落到 showCoverPlaceholder 的
+        // 渐变占位）。否则卡片会停在「空 poster + 无占位类」= 静默黑卡
+        //（2026-09-25 实测：16 张里 13 张如此；原实现这条路终点必有占位）。
+        if (coverRetryIdx < COVER_RETRY_DELAYS.length) { scheduleCoverRetry(); return; }
+        refreshCover();
+        scheduleLongRetry();   // v0.6.217：跨过 60s 冷却再试一轮（有界）
+      }
+      if (dec) {
+        dec(item.pic).then(function (u) {
+          if (!applyCover(u)) onRetryFail();
+        }).catch(onRetryFail);
+        return;
+      }
+      refreshCover();   // 失败会再次落到 showCoverPlaceholder → 续排下一次
+    }
+    function scheduleCoverRetry() {
+      if (coverRetryTimer || coverRetryIdx >= COVER_RETRY_DELAYS.length) return;
+      var wait = COVER_RETRY_DELAYS[coverRetryIdx++];
+      coverRetryTimer = setTimeout(function () {
+        coverRetryTimer = null;
+        attemptCoverReload();
+      }, wait);
+    }
+    /** v0.6.217：长间隔重试（≥60s 硬失败冷却），有界 COVER_RETRY_ROUNDS 轮 */
+    function scheduleLongRetry() {
+      if (coverRetryTimer || coverRetryRound >= COVER_RETRY_ROUNDS) return;
+      coverRetryRound++;
+      coverRetryIdx = 0;   // 新一轮重新走完整退避梯度
+      coverRetryTimer = setTimeout(function () {
+        coverRetryTimer = null;
+        attemptCoverReload();
+      }, COVER_RETRY_ROUND_GAP);
     }
     // v0.6.0 加密封面懒解密：源注册了解密器（pic 是加密 URL，blob 不可持久化）
     // → poster 先空，异步解密后回填。否则缓存加载的 blob URL 重启失效 → 封面黑。
@@ -154,9 +314,13 @@
         var _raw = item.pic;
         video.removeAttribute('poster');
         video.poster = '';
+        armSoftPlaceholder();   // v0.6.217：解密期间先亮占位层（不再空白黑卡）
         _dec(_raw).then(function (u) {
-          if (u) video.poster = u;
-          else refreshCover();
+          if (u) {
+            disarmSoftPlaceholder();
+            video.poster = u;
+            clearCoverPlaceholder();   // 占位层不透明，回填就必须撤（v0.6.194 教训）
+          } else { refreshCover(); }
         }).catch(refreshCover);
       }
     }
@@ -169,9 +333,13 @@
       var _raw = item.pic;
       video.removeAttribute('poster');
       video.poster = '';
-      V.aggregations.picUrlOf(item.sourceId, { pic: _raw }).then(function (u) {
-        if (u) video.poster = u;
-        else refreshGroupCover();
+      armSoftPlaceholder();   // v0.6.217：解析期间先亮占位层（同解密分支）
+      V.aggregations.picUrlOf(picSrcHint(item, grp), { pic: _raw }).then(function (u) {
+        if (u) {
+          disarmSoftPlaceholder();
+          video.poster = u;
+          clearCoverPlaceholder();
+        } else { refreshGroupCover(); }
       }).catch(refreshGroupCover);
       function refreshGroupCover() {
         var g = V.aggregations.getGroup(item.id);
@@ -180,10 +348,29 @@
         var ad;
         try { ad = V.siteAdapters.adapterFor(ms[0].src); } catch (e) { ad = null; }
         if (!ad || typeof ad.getVideoDetail !== 'function') { showCoverPlaceholder(); return; }
+        var settled = false;
+        var gTimer = setTimeout(function () {
+          if (settled) return;
+          settled = true;
+          showCoverPlaceholder();   // v0.6.217：组卡详情刷新同样必须有超时
+        }, DETAIL_TIMEOUT);
         ad.getVideoDetail(ms[0].id).then(function (d) {
-          if (d && d.pic) { video.poster = d.pic; return; }
+          if (settled) return;
+          settled = true;
+          clearTimeout(gTimer);
+          if (d && d.pic) {
+            disarmSoftPlaceholder();
+            video.poster = d.pic;
+            clearCoverPlaceholder();
+            return;
+          }
           showCoverPlaceholder();
-        }).catch(showCoverPlaceholder);
+        }, function () {
+          if (settled) return;
+          settled = true;
+          clearTimeout(gTimer);
+          showCoverPlaceholder();
+        });
       }
     }
     // v0.5.6 第二十三轮：**无封面占位**——本地视频无任何封面图（截帧未
@@ -230,21 +417,42 @@
     }, V.utils.fmtTime(item.duration));
     var badge = V.utils.el('span', { className: 'vsc-video-badge' }, [badgeText]);
 
-    // 播放/弹幕（图片区左下，学 bilibili：icon + 纯数字；悬停隐藏；
-    //   danmaku 缺失只显示播放；icon 用 codicon（play=播放三角、comment=弹幕气泡））
-    // v0.6.26：数据源没返回播放数（view 为 null/undefined/''）→ 整个 stats 不渲染
-    // （不兜底 0，避免「没数据」伪装成「真 0」）；真 0 正常显示
+    // v0.6.170 用户拍板：**不再关心播放量**——卡片不再显示播放数（也不再按它排序），
+    // 只保留弹幕数（有则显示）。播放量相关的请求/回写/存储一并退役。
     var _st = item.stat || {};
-    var _hasView = _st.view !== undefined && _st.view !== null && _st.view !== '';
-    var stats = _hasView ? V.utils.el('span', { className: 'vsc-video-stats' }, [
-      V.utils.el('span', { className: 'codicon codicon-play' }),
-      V.utils.el('span', { className: 'vsc-video-stats-num' }, V.utils.fmtCount(_st.view)),
-      _st.danmaku ? [
-        V.utils.el('span', { className: 'vsc-video-stats-sep' }, ' · '),
-        V.utils.el('span', { className: 'codicon codicon-comment' }),
-        V.utils.el('span', { className: 'vsc-video-stats-num' }, V.utils.fmtCount(_st.danmaku)),
-      ] : null,
+    var stats = _st.danmaku ? V.utils.el('span', { className: 'vsc-video-stats' }, [
+      V.utils.el('span', { className: 'codicon codicon-comment' }),
+      V.utils.el('span', { className: 'vsc-video-stats-num' }, V.utils.fmtCount(_st.danmaku)),
     ]) : null;
+
+    // v0.6.189 用户需求：**卡片图片区左下角**（= 之前显示播放量的地方，v0.6.170
+    // 播放量退役后空出来的位置）改显示**所属数据源**。源名在前（占原播放量位），
+    // 弹幕数有则排在其右；两者同处 .vsc-video-media-left 一行（悬停一起隐藏
+    // 让位左下角黑名单按钮，见 components.css:1023 同款约定）。
+    // v0.6.218 用户需求：「聚合视频卡片左下角要显示的不是具体哪个数据源，而是
+    // 有多少个数据源」→ 组卡（grp）改显示聚合信息，具体源名进 title 提示。
+    // v0.6.220 用户澄清：「不是显示几个数据源，而是显示由多少个视频聚合起来」
+    // → 显示**成员视频数**（`grp.members.length`，含本地成员），源清单只进 title。
+    var srcName = '', srcTip = '';
+    if (grp) {
+      var gsrc = groupSourceNames(grp);
+      var gcount = (grp.members || []).length;
+      srcName = '聚合 ' + gcount + ' 个视频';
+      srcTip = '已聚合 ' + gcount + ' 个视频（' + gsrc.names.join(' / ') + '）· 点击查看全部来源';
+    } else if (item.sourceId) {
+      srcName = sourceLabel(item.sourceId);
+      srcTip = '数据源：' + srcName;
+    }
+    var srcEl = srcName ? V.utils.el('span', {
+      className: 'vsc-video-src',
+      title: srcTip,
+    }, srcName) : null;
+    var leftKids = [];
+    if (srcEl) leftKids.push(srcEl);
+    if (stats) leftKids.push(stats);
+    var mediaLeft = leftKids.length
+      ? V.utils.el('div', { className: 'vsc-video-media-left' }, leftKids)
+      : null;
 
     // 静音钮（右下，悬停浮现）
     var mute = V.utils.el('button', {
@@ -289,17 +497,42 @@
     var marks = [];
     // v0.6.1 聚合：组角标（新颜色 is-group-mark，固定占矩阵位置 1=右上角，
     // 其余状态点顺延——placeMarks 按可见点 1..n 动态分配）
-    if (grp) {
+    // ★ v0.6.196 用户需求：**圆点语义分家**——「聚合」只指聚合了别的**在线**
+    // 数据源，「下载」指这条视频本地有副本（绿色 .is-local 复用，含义即本地副本）：
+    //   1 在线 + 1 本地 → 只显示下载点（不显示聚合点）；
+    //   2 在线 + 1 本地 → 下载点 + 聚合点；
+    //   2+ 在线 + 0 本地 → 只显示聚合点。
+    // 组成员形状 = [{src,id,part?}]（与 aggregations.orderMembers 同源）。
+    var grpOnline = 0;
+    var grpLocal = null;
+    ((grp && grp.members) || []).forEach(function (m) {
+      if (!m) return;
+      if (m.src === 'local' || /^local:/.test(m.id || '')) {
+        if (!grpLocal) grpLocal = m;
+        return;
+      }
+      grpOnline += 1;
+    });
+    if (grp && grpOnline >= 2) {
+      // v0.6.219：tooltip 原文「已聚合 N 个在线数据源」里的 N 其实是**成员数**
+      // （同源两个成员也被算成两个源）——与左下角新标签「N 个数据源」（按源去重）
+      // 自相矛盾。改为「视频数 + 去重后的源清单」（groupSourceNames 复用同一口径）。
+      var gs = groupSourceNames(grp);
       marks.push(V.utils.el('span', {
         className: 'vsc-video-saved-mark is-group-mark',
-        title: '已聚合 ' + grp.members.length + ' 个视频（点击查看全部来源）',
+        title: '已聚合 ' + ((grp.members || []).length) + ' 个视频（'
+          + gs.names.join(' / ') + '）· 点击查看全部来源',
       }));
     }
-    // 顺序：本地 → 收藏 → 代表作 → 待看（v0.5.6 第十九轮）
+    // 顺序：下载/本地 → 收藏 → 代表作 → 待看（v0.5.6 第十九轮；组角标仍在最前）
     // v0.5.6 第二十轮需求 1：快照（charVideos/fm）可能丢 local 字段——
     // 用 id 前缀 'local:' 兜底识别本地视频（marquee 卡补圆点）
-    var localMark = (item.local || /^local:/.test(item.id || ''))
-      ? V.utils.el('span', { className: 'vsc-video-saved-mark is-local', title: '本地视频' })
+    var isLocalItem = !!(item.local || /^local:/.test(item.id || ''));
+    var localMark = (isLocalItem || grpLocal)
+      ? V.utils.el('span', {
+        className: 'vsc-video-saved-mark is-local',
+        title: isLocalItem ? '本地视频' : '已下载到本地',
+      })
       : null;
     if (localMark) marks.push(localMark);
     var favMark = V.utils.el('span', {
@@ -459,7 +692,9 @@
     media.appendChild(shade);
     if (placeholder) media.appendChild(placeholder);
     media.appendChild(actions);
-    if (stats) media.appendChild(stats);
+    // v0.6.189：左下角容器（数据源名 + 弹幕数）—— 替代原 stats 单元素
+    // （stats 若存在必已挂进 mediaLeft；hotUpdateStats 的后代选择器不受影响）
+    if (mediaLeft) media.appendChild(mediaLeft);
     if (cover) {
       // 封面布局：日期 + 时长徽章 → 右下角一排（日期在时长左侧，用户需求）
       var dateEl = V.utils.el('span', { className: 'vsc-video-cover-date' },
@@ -557,12 +792,53 @@
     /* 悬停预览（比例倍速：rate = min(15, max(1, duration/10))）/ 离开复位。
        v0.3.71 用户需求：触发区域只有图片（media）——鼠标移到标题/meta 区
        不触发倍速预览（原挂在 card 上） */
+    /* v0.6.246：组卡也能悬停预览——组卡自己没有播放地址，取组内**任一可用成员**
+     * 作为预览源（用户需求「随便用一个都行」）。选择顺序：与卡片封面同源的在线
+     * 成员 → 其它在线且已激活的成员（按 sourceHealth 排序，ok 优先、down 排除）
+     * → 本地成员（objectURL 直链，preview 里已有 local: 特判）。结果缓存在
+     * card.__pvItem：同一张卡反复悬停固定用同一条，不会每次换源。 */
+    function previewItem() {
+      if (!item._grp) return item;
+      if (card.__pvItem) return card.__pvItem;
+      var gid = item._gid || item.id;
+      var grp = (V.aggregations && V.aggregations.getGroup) ? V.aggregations.getGroup(gid) : null;
+      var members = (grp && grp.members) || [];
+      var active = (V.multisource && V.multisource.activeSources) ? V.multisource.activeSources() : [];
+      var coverSrc = item.sourceId || (grp && grp.coverSrc) || '';
+      var online = [], locals = [];
+      members.forEach(function (m) {
+        if (!m || !m.id) return;
+        if (/^local:/.test(m.id) || m.src === 'local' || m.src === 'local-private') { locals.push(m); return; }
+        if (active.indexOf(m.src) < 0) return;   // 源未激活 → 取不到播放地址
+        var a = V.siteAdapters && V.siteAdapters.adapterFor && V.siteAdapters.adapterFor(m.src);
+        if (!a || typeof a.getPlayInfo !== 'function') return;
+        online.push(m);
+      });
+      var rank = function (m) {
+        var st = '';
+        try { st = (V.sourceHealth && V.sourceHealth.state) ? V.sourceHealth.state(m.src).status : ''; } catch (e) { st = ''; }
+        return st === 'down' ? 3 : (st === 'degraded' ? 2 : (st === 'unknown' ? 1 : 0));
+      };
+      var pick = null;
+      if (online.length) {
+        online.sort(function (a, b) {
+          var ca = (a.src === coverSrc ? 0 : 1), cb = (b.src === coverSrc ? 0 : 1);
+          if (ca !== cb) return ca - cb;         // 优先卡片展示的那条
+          return rank(a) - rank(b);              // 其次按源健康状况
+        });
+        if (rank(online[0]) < 3) pick = online[0];   // 全是 down 源 → 先不用（免得白等）
+      }
+      if (!pick && locals.length) pick = locals[0];  // 在线源都不可用 → 退到本地副本
+      if (!pick) return null;
+      card.__pvItem = { id: pick.id, sourceId: pick.src, title: item.title };
+      return card.__pvItem;
+    }
     media.addEventListener('mouseenter', function () {
       if (reduce) return;                    // demo：reduced-motion 不自动播放
-      // v0.6.1 聚合：组卡无真实视频 id，禁用帧采样预览
-      if (item._grp) return;
+      var pv = previewItem();
+      if (!pv) return;                       // 组内无可用成员（源未激活/全不可用）：不预览
       card.classList.add('is-previewing');
-      V.preview.enter(card, item);
+      V.preview.enter(card, pv);
     });
     media.addEventListener('mouseleave', function () {
       card.classList.remove('is-previewing');
@@ -622,21 +898,30 @@
       btn.setAttribute('title', on ? labelOn : labelOff);
       icon.className = 'codicon ' + (on ? iconOn : iconOff);
     }
+    /* v0.6.245：本卡两个面的重算入口（圆点 + 悬停按钮态）。除按钮 handler 直接
+     * 调用外，还挂到 card.__syncMarks，供 V.saved 'change' 订阅在**另一张卡**
+     * 切换时刷新本卡（同一视频的墙卡 ↔ 代表作滚动排卡同步）。 */
+    function syncCardMarks() {
+      syncMarks();
+      setBtn(watchBtn, watchBtn.querySelector('.codicon'),
+        V.saved.isWatch(item.id, item.sourceId),
+        '已加入待看', '加入待看', 'codicon-check', 'codicon-add');
+      setBtn(favBtn, favBtn.querySelector('.codicon'),
+        V.saved.isFav(item.id, item.sourceId),
+        '已收藏', '收藏', 'codicon-heart-filled', 'codicon-heart');
+    }
+    card.__syncMarks = syncCardMarks;
+    ensureMarkSync();   // 模块级订阅（幂等），跨卡同步靠它
+
     watchBtn.addEventListener('click', function (e) {
       e.preventDefault(); e.stopPropagation();
       V.saved.toggleWatch(item);
-      var on = V.saved.isWatch(item.id, item.sourceId);
-      setBtn(watchBtn, watchBtn.querySelector('.codicon'), on,
-        '已加入待看', '加入待看', 'codicon-check', 'codicon-add');
-      syncMarks();
+      syncCardMarks();
     });
     favBtn.addEventListener('click', function (e) {
       e.preventDefault(); e.stopPropagation();
       V.saved.toggleFav(item);
-      var on = V.saved.isFav(item.id, item.sourceId);
-      setBtn(favBtn, favBtn.querySelector('.codicon'), on,
-        '已收藏', '收藏', 'codicon-heart-filled', 'codicon-heart');
-      syncMarks();
+      syncCardMarks();
     });
 
     // v0.5.6 第十五轮需求 5：返回恢复后的静默窗（app.js reveal 置
@@ -688,6 +973,103 @@
     if (isNaN(d.getTime())) return '';
     var p = function (n) { return n < 10 ? '0' + n : '' + n; };
     return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+  }
+
+  /**
+   * v0.6.218 用户需求：组卡左下角显示**多少个数据源**而非某个具体源名。
+   * 计数口径：在线源按 srcId **去重**（同一源的两个成员只算一个），
+   * 本地系（`local` / `local-private` / id 前缀 `local:`，与上方圆点判定
+   * 同一套条件）合并计 **1 个**。返回 {count, names}（names 供 title 提示）。
+   */
+  function groupSourceNames(grp) {
+    var seen = {}, names = [], local = false;
+    var ms = (grp && grp.members) || [];
+    for (var i = 0; i < ms.length; i++) {
+      var m = ms[i] || {};
+      var sid = String(m.src || '');
+      var isLocal = sid === 'local' || sid === 'local-private'
+        || /^local:/.test(String(m.id == null ? '' : m.id));
+      if (isLocal) { local = true; continue; }
+      if (!sid || seen[sid]) continue;
+      seen[sid] = 1;
+      names.push(sourceLabel(sid));
+    }
+    if (local) names.push(sourceLabel('local') || '本地视频');
+    return { count: names.length, names: names };
+  }
+
+  /**
+   * v0.6.189 用户需求：卡片图片区左下角显示**所属数据源**的显示名。
+   * 解析顺序（与 pages/category.js:28 / pages/detail.js:349 / pages/home.js:86
+   * 完全一致，避免另造一套名字）：适配器 meta.name（插件源的自命名，
+   * 如 91n/17c/kkav；内置源 local → '本地视频'，本地文件夹源 → 文件夹名）
+   * → dataSources 注册表的 name → 原样 id（兜底，绝不返回空串）。
+   */
+  function sourceLabel(sourceId) {
+    if (!sourceId) return '';
+    var name = '';
+    try {
+      var ad = V.siteAdapters && V.siteAdapters.adapterFor
+        ? V.siteAdapters.adapterFor(sourceId) : null;
+      if (ad && ad.meta && ad.meta.name) name = String(ad.meta.name);
+    } catch (e) { name = ''; }
+    if (!name) {
+      var reg = null;
+      try { reg = V.store && V.store.get ? V.store.get('dataSources') : null; } catch (e2) { reg = null; }
+      if (typeof reg === 'string') {
+        try { reg = JSON.parse(reg); } catch (e3) { reg = null; }
+      }
+      if (reg && reg.length) {
+        for (var i = 0; i < reg.length; i++) {
+          if (reg[i] && reg[i].id === sourceId && reg[i].name) {
+            name = String(reg[i].name);
+            break;
+          }
+        }
+      }
+    }
+    return name || String(sourceId);
+  }
+
+  /** v0.6.236：封面 URL 补全主机（根相对路径 → 绝对）。
+   *  为什么：墙分片（vshell.wall.*）持久化时 source-feed 会把 pic 的域名剥成
+   *  根相对路径（`/data/cover/2025/…`），分片自带 `baseUrl`。**注册了解密器的源**
+   *  （17c/91n）由解密器自己补主机；而**没有解密器**的源（kkav）走不到
+   *  aggregations.resolvePicUrl 的 baseUrl 分支——卡片直接把相对路径塞进
+   *  `<video poster>` → 浏览器按页面地址解析成 `https://app.local/data/…` → 404
+   *  → 黑封面（实测某次会话角色页 11 张 kkav 卡 poster 全是相对路径）。
+   *  这里用 aggregations.wallBaseUrl(源) 兜底；已是绝对 URL / blob / data 原样返回。 */
+  function absPic(sourceId, u) {
+    var s = String(u || '');
+    if (!s || /^(?:https?:|blob:|data:)/i.test(s)) return s;
+    if (s.indexOf('//') === 0) return 'https:' + s;
+    if (s.charAt(0) !== '/') return s;   // 其它形态（相对文件名等）交给浏览器
+    try {
+      var b = V.aggregations && V.aggregations.wallBaseUrl
+        ? V.aggregations.wallBaseUrl(sourceId) : '';
+      if (b) return String(b).replace(/\/+$/, '') + s;
+    } catch (e) { /* noop */ }
+    return s;
+  }
+
+  /** 本地系源（local / local-private / local:…）：没有墙分片 ⇒ wallBaseUrl 取不到主机 */
+  function isLocalishSrc(s) {
+    s = String(s || '');
+    return s === 'local' || /^local[-_:]/.test(s);
+  }
+
+  /** v0.6.236：封面基址用的源。组卡的 sourceId 可能是本地源（历史页按成员源建项、
+   *  组 coverSrc 也是 local），而封面路径实际来自在线成员（如 kkav 的 `/data/cover/…`）
+   *  → 本地源拿不到 baseUrl、poster 停在相对路径 404。这里退到组内第一个在线成员源。 */
+  function picSrcHint(item, grp) {
+    var s = (item && item.sourceId) || '';
+    if (grp && isLocalishSrc(s)) {
+      var ms = grp.members || [];
+      for (var i = 0; i < ms.length; i++) {
+        if (ms[i] && ms[i].src && !isLocalishSrc(ms[i].src)) return ms[i].src;
+      }
+    }
+    return s;
   }
 
   /**
@@ -754,13 +1136,15 @@
       if (!vid || !map[vid]) continue;
       var it = map[vid];
       if (it.sourceId && card.getAttribute('data-src') !== it.sourceId) continue;
-      if (!it.stat) continue;
+      // v0.6.170：播放量退役——只热更新弹幕数
+      if (!it.stat || !it.stat.danmaku) continue;
       var nums = card.querySelectorAll('.vsc-video-stats .vsc-video-stats-num');
       if (!nums || !nums.length) continue;
-      nums[0].textContent = V.utils.fmtCount(it.stat.view);
-      if (nums[1] && it.stat.danmaku) nums[1].textContent = V.utils.fmtCount(it.stat.danmaku);
+      nums[0].textContent = V.utils.fmtCount(it.stat.danmaku);
     }
   }
 
-  V.videoCard = { create: create, hotUpdateStats: hotUpdateStats };
+  // v0.6.193：sourceLabel 一并导出——观看历史页（pages/history.js）的源筛选
+  // chips 与卡片左下角标签必须用**同一套**源名解析，否则同一源两处不同名。
+  V.videoCard = { create: create, hotUpdateStats: hotUpdateStats, sourceLabel: sourceLabel };
 })();

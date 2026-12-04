@@ -14,7 +14,11 @@
   // 并打断平滑滚动动画）
   try { history.scrollRestoration = 'manual'; } catch (e) { /* 忽略 */ }
 
-  var PAGE_NAMES = ['home', 'category', 'video', 'watchlist', 'downloads', 'search', 'searchtags', 'blacklist', 'role', 'settings'];
+  // v0.6.128：新增 'local'（本地视频独立页 #/local）
+  // v0.6.139：新增 'mine'（我的：待看/收藏/本地/设置 聚合页 #/mine）
+  // v0.6.147：新增 'characters'（角色列表独立页 #/characters，原浮窗）
+  // v0.6.162：新增 'feed'（抖音刷独立页 #/feed/<源>:<id>，列表不再有视图切换）
+  var PAGE_NAMES = ['home', 'category', 'video', 'watchlist', 'history', 'downloads', 'search', 'searchtags', 'blacklist', 'local', 'mine', 'characters', 'role', 'feed', 'settings'];
   var current = null;
   var prevRoute = null;
   var switching = false;   // v0.5.6：数据源切换加载动画标记（start 读 → boot 收尾）
@@ -168,6 +172,22 @@
       var t0 = Date.now();
       var tryRestore = function () {
         if (scrollState[route.name] !== saved) return;
+        // v0.6.75：用户在恢复窗口内已滚动（滚轮桥/原生 wheel 标记）——
+        // 放弃恢复，尊重用户当前滚动位置（否则每 300ms 强制拉回 saved
+        // 会打断滚动/平滑动画，实测加载后滚动被反复拽回旧位置）
+        if (window.__VS_USER_SCROLLING__) {
+          delete scrollState[route.name];
+          window.__VS_RESTORE_PATH__ = 'user-scroll';
+          reveal();
+          return;
+        }
+        /* ★v0.6.211：轮询里必须**重新写入**一次（原实现只读 cur 干等）——
+           目标页的数据是异步到的（主页墙要等 source-feed/缓存到货才挂），
+           mount 那一刻容器还不够高 → scrollTop 被钳到 0，且此后再没人写
+           → 3s 后恒走 'timeout'，返回后停在顶部。实测：离开时记 420，
+           回来 __VS_LAST_SAVED__=420 / __VS_LAST_KEEP__=true 但
+           __VS_RESTORE_PATH__='timeout'、scrollTop=0。 */
+        restoreScroll(saved);
         var sc = document.querySelector('.vshell-page');
         var feed = sc && sc.querySelector('.vshell-feed');
         var cur = feed ? feed.scrollTop : (sc ? sc.scrollTop : 0);
@@ -176,15 +196,6 @@
           window.__VS_RESTORE_PATH__ = 'poll';
           reveal();
           calibrate(saved);
-          return;
-        }
-        // v0.6.75：用户在恢复窗口内已滚动（滚轮桥/原生 wheel 标记）——
-        // 放弃恢复，尊重用户当前滚动位置（否则每 300ms 强制拉回 saved
-        // 会打断滚动/平滑动画，实测加载后滚动被反复拽回旧位置）
-        if (window.__VS_USER_SCROLLING__) {
-          delete scrollState[route.name];
-          window.__VS_RESTORE_PATH__ = 'user-scroll';
-          reveal();
           return;
         }
         if (Date.now() - t0 < 3000) setTimeout(tryRestore, 300);
@@ -474,6 +485,8 @@
     V.theme.watchSystem();
     V.downloader.init();
     V.fab.init();
+    // v0.6.251 用户需求：快速回到顶部按钮（有视频墙 + 已滚动的页面才出现）
+    if (V.totop && V.totop.mount) V.totop.mount(app);
     // v0.5.6 第十二轮需求 2：本地视频数据源预恢复（IDB File → objectURL；
     // 异步，不阻塞启动；首次进入主页时主页缓存/刷新会合并本地项）
     if (V.localVideos && V.localVideos.init) V.localVideos.init();
@@ -534,6 +547,19 @@
    *  v0.5.7 多源：所有激活插件源（隐私已由 multisource 排除）并行注入，
    *  全部就绪后 boot；单源时退化为原逻辑 */
   function start() {
+    // v0.6.116 用户规则：缓存不跨进程——新进程启动先清空第①类会话缓存
+    // （wall./videos./searchCache./shots3./scanned./played.）再走其余流程。
+    // 必须在隐私清洗、非激活源 searchCache 清理、refreshRegistry、
+    // ensureLoaded 之前（清完再让 boot 从零拉数据）。判据与分类见
+    // core/store.js 的 ensureSession / FR-5A。
+    try {
+      var sess = (V.store && V.store.ensureSession) ? V.store.ensureSession() : null;
+      window.__VS_SESSION__ = sess;
+      if (sess && sess.fresh && sess.purged && sess.purged.count) {
+        console.log('[vshell] 新会话 → 清空会话缓存 ' + sess.purged.count
+          + ' 键（约 ' + Math.round(sess.purged.bytes / 1024) + ' KB）');
+      }
+    } catch (e) { /* noop */ }
     // v0.5.7 用户澄清：隐私源 = 启动时自动取消加载（设置里显示未勾选），
     // 但**允许手动加载**。冷启动（sessionStorage 无 skipPrivCheck 标记）时
     // 把隐私源从启用集剔除——下次启动隐私源不再自动挂载；本会话用户手动
@@ -584,8 +610,10 @@
         }
         if (sid !== null && !act[sid]) {
           localStorage.removeItem(ck);
-          var b = window.__VS_STORE_BRIDGE__;
-          if (b && b.del) { try { b.del(ck); } catch (e) { /* noop */ } }
+          // v0.6.116 修复 B1：桥删除必须传**裸键**——原实现传带 'vshell.'
+          // 前缀的全键，Dart 侧再补前缀 → 删 vshell.vshell.* = 静默空操作，
+          // 宿主副本残留并经 __VS_SYNC__ 回流（V.store.bridgeDel 负责去前缀）
+          if (V.store && V.store.bridgeDel) V.store.bridgeDel(ck);
         }
       }
     } catch (e) { /* noop */ }
@@ -649,6 +677,80 @@
         localStorage.removeItem('vshell.watch');
       }
     } catch (e) { /* noop */ }
+    // v0.6.132 本地视频升格为一等数据源：把散在各源桶里的 local:* 记录搬进
+    // `local` 桶。升级前本地条目没有 sourceId → 观看进度/收藏/黑名单按「当前源」
+    // 分桶，不迁移的话用户原有的「已看 / 已收藏 / 已屏蔽」会凭空消失。一次性、
+    // 幂等；源桶里的同名条目删除、**桶键保留**（删除键会被 __VS_SYNC__ 的补缺
+    // 合并从宿主副本写回来）。走 V.store 读写，保持 mem 与 localStorage 一致。
+    try {
+      var isLocalId = function (k) {
+        return String(k == null ? '' : k).indexOf('local:') === 0;
+      };
+      window.__VS_UPGRADE__ = window.__VS_UPGRADE__ || {};
+      [['saved', { watch: [], fav: [] }], ['watched', {}], ['blacklist', []]]
+        .forEach(function (pair) {
+          var base = pair[0];
+          var tgtBare = base + '.local';
+          var tgt = V.store.get(tgtBare);
+          if (tgt === undefined || tgt === null) tgt = pair[1];
+          var moved = 0;
+          var bucketKeys = [];
+          for (var bi = 0; bi < localStorage.length; bi++) {
+            var bk = localStorage.key(bi) || '';
+            if (bk.indexOf('vshell.' + base + '.') !== 0) continue;
+            var bare = bk.slice('vshell.'.length);
+            if (bare !== tgtBare) bucketKeys.push(bare);
+          }
+          bucketKeys.forEach(function (bare) {
+            var val = V.store.get(bare);
+            if (!val || typeof val !== 'object') return;
+            var touched = false;
+            if (Array.isArray(val)) {
+              var keep = [];
+              val.forEach(function (it) {
+                if (it && isLocalId(it.id) && Array.isArray(tgt)) {
+                  if (!tgt.some(function (x) { return x && x.id === it.id; })) tgt.push(it);
+                  moved++; touched = true;
+                } else keep.push(it);
+              });
+              if (touched) V.store.set(bare, keep);
+              return;
+            }
+            Object.keys(val).forEach(function (kk) {
+              if (isLocalId(kk)) {                      // watched 形状 {id: 时间戳}
+                if (Array.isArray(tgt)) return;
+                if (tgt[kk] === undefined) tgt[kk] = val[kk];
+                delete val[kk];
+                moved++; touched = true;
+                return;
+              }
+              var sub = val[kk];
+              if (!Array.isArray(sub)) return;          // saved 形状 {watch:[],fav:[]}
+              var kept = [];
+              sub.forEach(function (it) {
+                if (it && isLocalId(it.id) && !Array.isArray(tgt) && Array.isArray(tgt[kk])) {
+                  if (!tgt[kk].some(function (x) { return x && x.id === it.id; })) tgt[kk].push(it);
+                  moved++; touched = true;
+                } else kept.push(it);
+              });
+              val[kk] = kept;
+            });
+            if (touched) V.store.set(bare, val);
+          });
+          if (moved) {
+            V.store.set(tgtBare, tgt);
+            window.__VS_UPGRADE__[base] = moved;
+          }
+        });
+    } catch (e) { /* noop */ }
+    // v0.6.132：注册内置数据源适配器（本地视频 = 一等源）。必须在
+    // refreshRegistry / ensureLoaded 之前；**不走桥**（无插件文件、无注册表项）
+    try {
+      if (V.localVideos && V.localVideos.adapter
+          && V.siteAdapters && V.siteAdapters.register) {
+        V.siteAdapters.register(V.localVideos.adapter);
+      }
+    } catch (e) { /* noop */ }
     // 再算激活源（含新插件）→ 注入 → boot
     var prep = V.multisource && V.multisource.refreshRegistry
       ? V.multisource.refreshRegistry().catch(function () { return false; })
@@ -659,6 +761,8 @@
         var srcIds = V.multisource ? V.multisource.activeSources()
           : [(V.dataSource && V.dataSource.get) ? V.dataSource.get() : 'acfun'];
         pluginIds = srcIds.filter(function (id) {
+          // v0.6.132：内置源不走文件注入（适配器已在启动时注册）
+          if (V.multisource && V.multisource.isBuiltin && V.multisource.isBuiltin(id)) return false;
           return V.dataSource && V.dataSource.isPlugin && V.dataSource.isPlugin(id);
         });
       } catch (e) { /* noop */ }

@@ -9,7 +9,9 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
+import 'package:dio/io.dart';   // v0.6.115：连接池（IOHttpClientAdapter）
 import 'package:file_selector/file_selector.dart';
+import 'package:window_manager/window_manager.dart';   // v0.6.170：自绘标题栏三键
 
 import '../data/data_source.dart';
 import '../data/models.dart';
@@ -19,6 +21,36 @@ import 'vs_store.dart';
 class WebBridge {
   final DataSource source;
   WebBridge(this.source);
+
+  /// v0.6.115 连接复用（2026-09-25 实测根因）：
+  /// 原先 netFetch **每次调用都 new 一个 Dio** → 新 HttpClient → 不复用连接 →
+  /// 每次请求都要重新解析 DNS 并重掷「18 选 1」的连接彩票。实测数据：
+  ///   · 站点 18 条 A 记录只有 1 条活着（其余静默丢包，连它要等 ~3.2s SYN 超时）
+  ///   · 桥层每次 2.8–3.6s；同一条 keep-alive 连接上服务端只要 46–50ms
+  ///   · 应用内原生 fetch 全超时（12s×5 全败），所以桥层是唯一可用路径
+  /// 现在全程共用一个 Dio（其内部 HttpClient 自带连接池 + keep-alive）。
+  static Dio? _netDioInst;
+  static HttpClient? _netHttpInst;
+
+  /// 取（惰性建）共享网络客户端。idleTimeout 120s：用户思考期间连接不失效，
+  /// 下一次请求仍走复用，而不是重掷连接彩票。
+  Dio _netDio() {
+    if (_netDioInst != null) return _netDioInst!;
+    _netHttpInst = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 12)
+      ..idleTimeout = const Duration(seconds: 120);
+    _netDioInst = Dio(BaseOptions(
+      connectTimeout: const Duration(seconds: 12),
+      receiveTimeout: const Duration(seconds: 30),
+      sendTimeout: const Duration(seconds: 30),
+      responseType: ResponseType.plain,
+      // 888 挑战页 body 必须拿到（站方反爬），所有状态码都当正常响应返回
+      validateStatus: (_) => true,
+    ))
+      ..httpClientAdapter =
+          IOHttpClientAdapter(createHttpClient: () => _netHttpInst!);
+    return _netDioInst!;
+  }
 
   /// 处理一个桥方法调用；返回回传给 JS 的 JSON 字符串。
   /// 抛异常时由调用方转成 {err} 并 ok=false。
@@ -89,6 +121,27 @@ class WebBridge {
         final s = '${args.isNotEmpty ? args[0] : ''}';
         final m = RegExp(r'(?:ac|av|BV)?(\d{5,})').firstMatch(s);
         return m?.group(1);
+      // ---- v0.6.170 自绘标题栏（web 导航栏右上角三键 + 拖动区）----
+      // 系统标题栏已由 main.dart 的 setTitleBarStyle(TitleBarStyle.hidden) 隐藏，
+      // 这些方法把原生窗口能力交回 web：拖动、最小化、最大化/还原、关闭。
+      case 'winMinimize':
+        await windowManager.minimize();
+        return true;
+      case 'winToggleMax':
+        if (await windowManager.isMaximized()) {
+          await windowManager.unmaximize();
+        } else {
+          await windowManager.maximize();
+        }
+        return await windowManager.isMaximized();
+      case 'winClose':
+        await windowManager.close();
+        return true;
+      case 'winStartDrag':
+        await windowManager.startDragging();
+        return true;
+      case 'winIsMaximized':
+        return await windowManager.isMaximized();
       case 'storeSet':
         // web V.store.set 写穿（fire-and-forget）：键名 'vshell.' 前缀两边
         // 一致 → 与原生版 AppState 数据共享（watch/fav/blacklist/characters…）
@@ -171,21 +224,19 @@ class WebBridge {
             ? Map<String, dynamic>.from(opts['headers'] as Map)
             : <String, dynamic>{};
         try {
-          final dio = Dio(BaseOptions(
-            connectTimeout: Duration(milliseconds: timeout),
-            receiveTimeout: Duration(milliseconds: timeout),
-            sendTimeout: Duration(milliseconds: timeout),
-            responseType: ResponseType.plain,
+          // v0.6.115：改用共享 Dio（连接复用，见 _netDio 注释）；
+          // headers / 超时改按请求传（连接超时由客户端的 connectionTimeout 统一管）
+          final dio = _netDio();
+          final reqOpts = Options(
             headers: headers,
-            // 2026-09-01（17c 域名自动更新）：站方反爬返回 HTTP 888 挑战页，
-            // 必须拿到 body 才能分析挑战逻辑——所有状态码都当正常响应返回
-            validateStatus: (_) => true,
-          ));
+            sendTimeout: Duration(milliseconds: timeout),
+            receiveTimeout: Duration(milliseconds: timeout),
+          );
           final resp = method == 'POST'
-              ? await dio.post(url, data: opts['body'])
+              ? await dio.post(url, data: opts['body'], options: reqOpts)
               : await dio.get(url, queryParameters: opts['query'] is Map
                   ? Map<String, dynamic>.from(opts['query'] as Map)
-                  : null);
+                  : null, options: reqOpts);
           // 返回 {ok, status, text, finalUrl, headers}：
           // finalUrl = dio 跟随重定向后的最终 URL（realUri）；headers 多值 join
           final respHeaders = <String, String>{};

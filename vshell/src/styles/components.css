@@ -31,24 +31,6 @@
 .vshell.theme-light .vshell-navbar {
   background: rgba(255, 255, 255, 0.85);
 }
-.vshell-nav-home {
-  width: 36px;
-  height: 36px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 8px;
-  color: var(--vscode-foreground);
-  transition: background 120ms ease, transform 120ms ease;
-}
-.vshell-nav-home .codicon {
-  font-size: 18px;
-  line-height: 1;
-}
-.vshell-nav-home:hover {
-  background: var(--vscode-toolbar-hoverBackground);
-  transform: scale(1.06);
-}
 .vshell-nav-brand {
   display: inline-flex;
   align-items: center;
@@ -517,7 +499,57 @@
   border-radius: 8px;
   color: var(--vscode-foreground);
   font-size: 13px;
-  transition: background 120ms ease, color 120ms ease;
+  /* v0.6.201：出现/消失动画（.is-nav-hidden）——width/margin 过渡需要**显式宽度**，
+     由下面的 .vshell-navbar > .vshell-nav-btn 钉 36px（= 今天实测值：图标 16 +
+     左右各 10 内边距），收起时才是 36→0 平滑收缩而非瞬间跳变 */
+  transition: background 120ms ease, color 120ms ease,
+    width 220ms cubic-bezier(0.4, 0, 0.2, 1),
+    margin 220ms cubic-bezier(0.4, 0, 0.2, 1),
+    padding 220ms cubic-bezier(0.4, 0, 0.2, 1),
+    opacity 160ms ease,
+    transform 220ms cubic-bezier(0.4, 0, 0.2, 1),
+    visibility 0s linear 0s;
+}
+/* v0.6.201：桌面顶栏那两颗按钮（卡片布局 / 详情↔抖音刷）显式定宽，供收起动画用 */
+.vshell-navbar > .vshell-nav-btn { width: 36px; box-sizing: border-box; }
+/* v0.6.201：隐藏态 = **收起**而不是 display:none —— 同一颗按钮，宽度收到 0、
+   淡出、微缩；width/padding/margin 全归零 ⇒ 不占位，邻居平滑让位。
+   visibility 延迟 220ms 生效（收起动画结束时才不可见），显示时立即恢复。 */
+.vshell .vshell-nav-btn.is-nav-hidden {
+  width: 0;
+  padding-left: 0;
+  padding-right: 0;
+  margin: 0;
+  opacity: 0;
+  transform: scale(0.6);
+  visibility: hidden;
+  pointer-events: none;
+  overflow: hidden;
+  transition: background 120ms ease, color 120ms ease,
+    width 220ms cubic-bezier(0.4, 0, 0.2, 1),
+    margin 220ms cubic-bezier(0.4, 0, 0.2, 1),
+    padding 220ms cubic-bezier(0.4, 0, 0.2, 1),
+    opacity 160ms ease,
+    transform 220ms cubic-bezier(0.4, 0, 0.2, 1),
+    visibility 0s linear 220ms;
+}
+/* v0.6.211：导航栏最左（品牌右侧）的路由历史箭头 —— ← 上一个页面 / → 下一个页面
+   （用户需求：桌面端把详情页返回按钮升级为全页面路由导航）。容器只在断点切换时
+   收放（移动端整颗收起，见 responsive.css ≤768 块），按钮本身永远在位。 */
+.vshell .vshell-nav-hist {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 120px;          /* 收起动画的显式上限（内容 2×36 + gap 4，留余量不裁切） */
+  overflow: hidden;
+  transition: max-width 220ms cubic-bezier(0.4, 0, 0.2, 1), opacity 160ms ease,
+    visibility 0s linear 0s;
+}
+/* 历史到头（无可回退/前进项）→ 置灰不可点、**仍占位**：箭头位置稳定，
+   不像「卡片布局」按钮那样收放跳位。置灰值同 .vshell-sniff-dl:disabled 口径 */
+.vshell .vshell-nav-hist-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 /* 待看按钮（center 之后的第一个 nav-btn）：把按钮组推向右端。
    按钮组已被包进 .vshell-nav-actions 并挂到 body 直系（navbar 的
@@ -574,6 +606,14 @@
    旧卡片加 .no-anim 跳过动画（0,2,0 压过上面 .vsc-video-card 的 animation 0,1,0） */
 .vsc-video-card.no-anim {
   animation: none;
+}
+/* v0.6.239 顺位动画：被删除的卡以「幽灵克隆」在原位置淡出缩小
+   （原节点当场摘除 → 其余卡同帧开始 FLIP 滑动；见 components/wall.js ghostOut/playShift）。
+   幽灵是 .vsc-video-card 的克隆，故必须禁掉入场动画（JS 加 .no-anim）并脱离布局。 */
+.vsc-card-ghost {
+  transform-origin: center center;
+  will-change: opacity, transform;
+  pointer-events: none;
 }
 /* v0.5.6 第十一轮（用户需求 5）：滚动恢复期间目标页先隐藏——防"先闪主页
    顶端 + 播卡片入场动画再跳目标位置"。app.js 在 saved&&keep 恢复流程中给
@@ -647,6 +687,10 @@
 .vsc-video-card.is-local-nocover:hover .vsc-video-placeholder { opacity: 0; }
 /* 懒截帧成功热更新 poster 后移除占位（video-card.js 同源处理） */
 .vsc-video-card.is-local-nocover.has-cover .vsc-video-placeholder { display: none; }
+/* v0.6.194：**拿到封面就撤占位，不再要求 is-local-nocover 同时在位**——本地导入
+   的热更新先前 `remove('is-local-nocover')` → 上面那条组合规则失配 → 不透明占位层
+   继续盖住刚回填的 poster（用户报「加完本地视频没封面，重进页面才有」）。 */
+.vsc-video-card.has-cover .vsc-video-placeholder { display: none; }
 
 /* v0.5.7：源未启用（角色页全源快照可见但源未激活）——卡片置灰 + 角标
    （icon 优先，不用 emoji）；点击仍可进详情（详情页有明确启用提示） */
@@ -695,6 +739,45 @@
 .vsc-video-stats .codicon { font-size: 12px; }
 .vsc-video-stats-sep { opacity: 0.7; }
 .vsc-video-media:hover .vsc-video-stats { opacity: 0; }
+
+/* ===== 图片区左下角一行：**所属数据源** + 弹幕数（v0.6.189 用户需求） =====
+ * 用户原话：「视频卡片图像部分的左下角（而不是视频卡片的左下角）也就是之前
+ * 显示播放量的地方，现在显示所属数据源」——即 .vsc-video-stats 所在位置；
+ * 源名在前（占原播放量位），弹幕数有则排在其右。
+ * 偏移/颜色/字号全部沿用 .vsc-video-stats 既有 token（不新造数值）：
+ *   left/bottom = spacing-size40（baseSizes.ts:135 = 4px）
+ *   color = badge-foreground（dark_modern.json:14）、字号 = fontSize-label2
+ * 悬停隐藏：与 stats/badge 同约定（左下角悬停要浮现黑名单按钮，见 1023 行
+ * 「stats 播放量悬停隐藏不冲突」）。 */
+.vsc-video-media-left {
+  position: absolute;
+  left: var(--vscode-spacing-size40);
+  bottom: var(--vscode-spacing-size40);
+  /* 右侧预留右下角时长徽章区（badge right: size40 + 文字宽 ≈ size400）
+     —— 源名再长也被省略号截断，绝不压到时长上 */
+  right: calc(var(--vscode-spacing-size400) + var(--vscode-spacing-size40));
+  display: inline-flex;
+  align-items: center;
+  gap: var(--vscode-spacing-size80);
+  color: var(--vscode-badge-foreground);
+  background: transparent;
+  font-size: var(--vscode-fontSize-label2);
+  line-height: 1.4;
+  opacity: 1;
+  transition: opacity 120ms ease;
+  pointer-events: none;
+}
+.vsc-video-media:hover .vsc-video-media-left { opacity: 0; }
+/* 源名：flex 里可收缩（min-width:0 才让 text-overflow 生效）、超长半行内省略 */
+.vsc-video-src {
+  min-width: 0;
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 容器已定位 → 弹幕数改静态排布（否则 absolute 会对容器二次偏移到右下角） */
+.vsc-video-media-left .vsc-video-stats { position: static; }
 
 /* ===== 封面布局（v0.3.36 用户需求：图片占满卡片、标题浮封面顶部、
    UP 不显示、日期放时长左侧）——.vshell-wall.is-cover 由布局切换按钮控制 ===== */
@@ -829,15 +912,15 @@
 .vsc-video-saved-mark.is-hidden { display: none; }
 .vsc-video-media:hover .vsc-video-saved-marks { opacity: 0; }
 
-/* ===== v0.6.1 聚合：组详情顶部源切换器（成员条） ===== */
-.vshell-group-bar {
-  display: flex; flex-wrap: wrap; gap: 6px;
-  padding: 8px 16px; margin-bottom: 4px;
-  border-bottom: 1px solid var(--vscode-sideBar-border, rgba(128, 128, 128, 0.35));
+/* ===== v0.6.104 聚合：组详情源切换器（操作行右端「源N」pill） ===== */
+.vshell-detail-actions-srcs {
+  display: flex; align-items: center; gap: 6px;
+  flex-wrap: wrap; row-gap: 6px;
+  margin-left: auto;   /* 推到操作行右端 */
 }
 .vshell-group-chip {
   display: inline-flex; align-items: center; gap: 6px;
-  max-width: 260px;
+  max-width: 220px;
   padding: 3px 10px;
   border: 1px solid var(--vscode-sideBar-border, rgba(128, 128, 128, 0.35));
   border-radius: 12px;
@@ -853,16 +936,46 @@
   color: var(--vscode-list-activeSelectionForeground, #ffffff);
 }
 .vshell-group-chip.is-inactive { opacity: 0.45; }
-.vshell-group-chip-src { font-weight: 600; }
-.vshell-group-chip-title {
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+.vshell-group-chip-num { font-weight: 600; }
+/* ===== v0.6.196 源切换器两排（用户需求）=====
+ * row1 = 在线数据源（源1..源N，JS 显式 gridRow=1/gridColumn=N）
+ * row2 = 其下挂的本地副本（gridRow=2 同列；下载来源由本地条目 dlSrc 决定）
+ * 同列多份本地副本依次向下叠（gridRow 递增 → 隐式行，故不写死行数） */
+.vshell-detail-srcs-grid {
+  display: grid;
+  gap: 6px;         /* 与 .vshell-detail-actions-srcs 的 gap 一致 */
+  row-gap: 4px;
+  align-items: center;
+  justify-items: start;
 }
+/* 本地副本 pill：绿边（与卡片 .is-local 圆点同色系）+ 图标替「源N」 */
+.vshell-group-chip.is-local-src {
+  border-color: var(--vscode-terminal-ansiGreen, #89d185);
+}
+.vshell-group-chip.is-local-src .codicon { font-size: 12px; }
 .vshell-group-chip-part {
   font-size: 10px; padding: 0 5px; border-radius: 8px;
   background: rgba(128, 128, 128, 0.25);
 }
 .vshell-group-chip-part.is-full {
   background: var(--vscode-terminal-ansiGreen, #89d185); color: #0b140b;
+}
+/* 解除聚合（源 pill 右侧，细分隔线） */
+.vshell-detail-actions-unmerge {
+  display: inline-flex; align-items: center;
+  margin-left: 8px; padding: 3px 10px;
+  border: 1px solid transparent;
+  border-left: 1px solid var(--vscode-sideBar-border, rgba(128, 128, 128, 0.35));
+  border-radius: 4px;
+  background: transparent;
+  color: var(--vscode-descriptionForeground, #9d9d9d);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.vshell-detail-actions-unmerge:hover {
+  background: var(--vscode-list-hoverBackground, rgba(128, 128, 128, 0.15));
+  color: var(--vscode-foreground, #cccccc);
 }
 
 /* ===== 卡片 tag 图片角标（v0.3.0 用户需求：tag 配图，左上角圆角方框） =====
@@ -1164,7 +1277,13 @@
 /* 尊重系统减弱动效偏好 */
 @media (prefers-reduced-motion: reduce) {
   .vsc-video-shade, .vsc-video-actions, .vsc-video-mute, .vsc-video-blacklist, .vsc-video-badge, .vsc-video-stats,
+  .vsc-video-media-left,
   .vsc-video-progress { transition: none; }
+  /* v0.6.204：导航栏按钮收放同样尊重「减少动态效果」
+     （底栏圆钮 / 高亮指示器的同款覆盖在 responsive.css 末尾——它们的规则定义
+     在那个文件里，必须同文件且在规则之后才压得住） */
+  .vshell .vshell-nav-btn, .vshell .vshell-win-controls,
+  .vshell .vshell-nav-hist { transition: none; }
 }
 
 /* 触屏（无 hover）：操作层常显（移动端适配，桌面行为照搬 demo） */
@@ -1414,6 +1533,13 @@
   z-index: 8;
 }
 .vshell-player-seekprev.is-on { display: block; }
+/* v0.6.107 无帧降级（用户 2026-09-24 裁定）：预览源出不了帧时（HLS/blob 原生
+   播不了、或压根没有直链）隐藏画面区，浮层退化成纯时间戳气泡——不留一块
+   160×90 的纯黑矩形。类名 no-frame 旧版就有（player.js 早已添加）但一直没有
+   对应样式 = 降级其实从未生效，此处补上。 */
+.vshell-player-seekprev.no-frame { width: auto; min-width: 56px; }
+.vshell-player-seekprev.no-frame .vshell-player-seekprev-canvas { display: none; }
+.vshell-player-seekprev.no-frame .vshell-player-seekprev-time { margin-top: 0; }
 .vshell-player-seekprev-canvas {
   display: block;
   width: 152px;
@@ -1599,9 +1725,22 @@
 .vshell-player-buffering .vshell-player-loading {
   display: flex;
 }
+/* v0.6.136 用户反馈「抖音刷加载时不显示加载动画」：v0.6.125 起 feed 在首帧前把
+   整个播放器 visibility:hidden（用静止封面顶替纯黑），缓冲指示被一起藏了。
+   visibility 会被子元素继承、但可被子元素覆盖——这里只把**缓冲指示**透出来，
+   视频画面与控件仍然隐藏（否则又会盖住封面/露出黑底）。
+   `.vshell-player` 是 position:relative，绘制在静态定位的封面之上，故指示居中
+   浮在封面上；其 35% 黑色蒙层恰好给出「正在加载」的视觉。 */
+.vshell-player.is-cover-held .vshell-player-loading {
+  visibility: visible;
+}
 /* 全屏：直接切换无动画（v0.2.5 回退——用户要求去除所有全屏动画效果） */
 .vshell-player-fullscreen {
   border-radius: 0;
+  /* v0.6.106 移动端全屏横滑调进度：全屏播放器内禁用浏览器自身手势——
+     横向 pan 会被浏览器识别成滚动/页面返回手势，并把 pointer 流打断成
+     pointercancel（手势半途失效）。全屏下没有需要滚动的内容，安全。 */
+  touch-action: none;
 }
 .vshell-player-muted .vshell-player-center {
   display: none;
@@ -1647,6 +1786,27 @@
 .vshell-feed::-webkit-scrollbar {
   display: none;
 }
+/* v0.6.125：空抖音刷的「正在加载」提示——feed 底色是纯黑，首拉回来前无任何
+   提示时观感就是「切到抖音刷页全是黑的」（用户反馈）。 */
+.vshell-wall-host {
+  position: relative;
+}
+.vshell-feed-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: #b9b9b9;
+  font-size: 13px;
+  pointer-events: none;
+  z-index: 2;
+}
+.vshell-feed-loading .codicon {
+  font-size: 18px;
+  animation: vshell-spin 0.9s linear infinite;
+}
 .vshell-feed-slide {
   position: relative;
   height: 100%;
@@ -1670,6 +1830,39 @@
   object-fit: cover;
   opacity: 0.55;
   transition: opacity 200ms ease;
+}
+/* v0.6.110 用户需求：取不到播放源时的明确提示（原来静默停在封面，
+   用户会以为「卡住了」）——居中浮层 + 重试按钮 */
+.vshell-feed-nosrc {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 18px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.66);
+  text-align: center;
+  z-index: 3;
+}
+.vshell-feed-nosrc-text {
+  font-size: 13px;
+  color: var(--vscode-foreground, #e8e8e8);
+}
+.vshell-feed-nosrc-btn {
+  font-size: 13px;
+  padding: 5px 16px;
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+  color: #fff;
+  background: var(--vscode-button-background, #0078d4);
+}
+.vshell-feed-nosrc-btn:hover {
+  background: var(--vscode-button-hoverBackground, #026ec1);
 }
 .vshell-feed .vshell-player {
   position: absolute;
@@ -2316,6 +2509,200 @@
 }
 /* 数据源项（v0.5.6 插件数据源）：插件行删除钮 + 添加按钮 */
 .vshell-settings-sources { gap: 6px; }
+/* ---------- v0.6.158 本地「虚拟文件夹」卡片（#/local 总览层）
+ * 文件夹 = 应用内聚合容器（与系统文件夹无关）；每个文件夹也是一个数据源。
+ * 按钮类一律带 `.vshell ` 前缀（base.css 的 `.vshell button` 是 (0,1,1)）。 */
+.vshell-folders-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: var(--vshell-card-gap, 6px);
+}
+.vshell .vshell-folder-card {
+  appearance: none;
+  -webkit-appearance: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--vscode-sideBar-border, var(--vscode-panel-border));
+  border-radius: var(--vscode-cornerRadius-large);
+  background: var(--vscode-surface-background, #181818);
+  box-shadow: var(--vscode-shadow-lg);
+  color: var(--vscode-foreground);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.vshell .vshell-folder-card:hover { border-color: var(--vscode-focusBorder); }
+.vshell-folder-cover {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  aspect-ratio: 16 / 9;
+  border-radius: 6px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, .04);
+}
+.vshell-folder-cover img { width: 100%; height: 100%; object-fit: cover; }
+.vshell-folder-cover .codicon {
+  font-size: 32px;
+  color: var(--vscode-descriptionForeground);
+}
+.vshell-folder-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.vshell-folder-name {
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vshell-folder-count {
+  flex: 0 0 auto;
+  font-size: var(--vscode-fontSize-label2);
+  color: var(--vscode-descriptionForeground);
+}
+/* 新建/重命名的内联输入行 */
+.vshell-local-edit {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 0 8px;
+}
+.vshell .vshell-local-input {
+  width: 200px;
+  padding: 5px 8px;
+  border: 1px solid var(--vscode-input-border, var(--vscode-panel-border));
+  border-radius: 4px;
+  background: var(--vscode-input-background, #3c3c3c);
+  color: var(--vscode-input-foreground, var(--vscode-foreground));
+  font: inherit;
+  font-size: 13px;
+}
+
+/* ---------- v0.6.155 数据源组合（用户需求：一键选取需要的一组数据源） ----------
+ * 注意：按钮一律带 `.vshell ` 前缀升到 (0,2,0)——base.css 的
+ * `.vshell button { background:none; border:none; padding:0 }` 是 (0,1,1)，
+ * 会压过裸类选择器（同「左栏 a/button 分色」那次坑）。 */
+.vshell-combo-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.vshell-combo-label {
+  font-size: var(--vscode-fontSize-label2);
+  color: var(--vscode-descriptionForeground);
+}
+.vshell-combo-empty {
+  font-size: var(--vscode-fontSize-label2);
+  color: var(--vscode-descriptionForeground);
+  opacity: .75;
+}
+.vshell .vshell-combo-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px 2px 0;
+  border: 1px solid var(--vscode-sideBar-border, var(--vscode-panel-border));
+  border-radius: var(--vscode-cornerRadius-large);
+  background: var(--vscode-surface-background, #181818);
+}
+.vshell .vshell-combo-chip:hover { border-color: var(--vscode-focusBorder); }
+.vshell .vshell-combo-name {
+  appearance: none;
+  -webkit-appearance: none;
+  border: none;
+  background: none;
+  color: var(--vscode-foreground);
+  font: inherit;
+  font-size: 12px;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+.vshell .vshell-combo-del {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: var(--vscode-descriptionForeground);
+  cursor: pointer;
+}
+.vshell .vshell-combo-del:hover {
+  background: var(--vscode-list-hoverBackground);
+  color: var(--vscode-foreground);
+}
+.vshell .vshell-combo-add {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border: 1px dashed var(--vscode-panel-border);
+  border-radius: var(--vscode-cornerRadius-large);
+  background: none;
+  color: var(--vscode-descriptionForeground);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.vshell .vshell-combo-add:hover {
+  border-color: var(--vscode-focusBorder);
+  color: var(--vscode-foreground);
+}
+.vshell-combo-save {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.vshell .vshell-combo-input {
+  width: 140px;
+  padding: 4px 8px;
+  border: 1px solid var(--vscode-input-border, var(--vscode-panel-border));
+  border-radius: 4px;
+  background: var(--vscode-input-background, #3c3c3c);
+  color: var(--vscode-input-foreground, var(--vscode-foreground));
+  font: inherit;
+  font-size: 12px;
+}
+.vshell .vshell-combo-ok {
+  appearance: none;
+  -webkit-appearance: none;
+  padding: 4px 10px;
+  border: 1px solid var(--vscode-focusBorder);
+  border-radius: 4px;
+  background: none;
+  color: var(--vscode-foreground);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+/* ---------- 下载位置（v0.6.135 用户需求 1：可设置下载视频的位置） ---------- */
+.vshell-downloaddir {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.vshell-downloaddir-name {
+  font-size: var(--vscode-fontSize-body1, 13px);
+  color: var(--vscode-foreground);
+}
+.vshell-downloaddir-actions { display: flex; gap: 6px; margin-left: auto; }
+.vshell-downloaddir-actions .vshell-btn { height: 26px; padding: 0 10px; font-size: 12px; }
 /* ---------- 数据源切换加载遮罩（v0.5.6 用户需求：切换后显示加载动画） ----------
  * 挂 documentElement（boot 清 body 不影响）；颜色带 fallback（html 可能
  * 尚未加 .vshell 类） */
@@ -3333,12 +3720,14 @@
 /* v0.5.6 用户需求：冲突样式与选择样式**同显**——选中冲突角色后：
    蓝底（选择样式）+ 红字/红竖条（冲突样式）并存；替换 v0.5.5 的
    「蓝底+蓝字」组合规则（用户反馈点击后冲突感完全消失） */
-.vshell-char-picker .vshell-char-list .vshell-tag-row.is-conflict.is-current {
+.vshell-char-picker .vshell-char-list .vshell-tag-row.is-conflict.is-current,
+.vshell-page-characters .vshell-char-list .vshell-tag-row.is-conflict.is-current {
   background: var(--vscode-list-activeSelectionBackground);
   color: var(--vscode-errorForeground);
   box-shadow: inset 3px 0 0 var(--vscode-errorForeground);   /* 冲突标记保留 */
 }
-.vshell-char-picker .vshell-char-list .vshell-tag-row.is-conflict.is-current .vshell-tag-row-name {
+.vshell-char-picker .vshell-char-list .vshell-tag-row.is-conflict.is-current .vshell-tag-row-name,
+.vshell-page-characters .vshell-char-list .vshell-tag-row.is-conflict.is-current .vshell-tag-row-name {
   color: var(--vscode-errorForeground);   /* 红字保留在蓝底上 */
   font-weight: 600;
 }
@@ -3350,14 +3739,16 @@
    （红竖条 + 红 tint 蒙层 + 红字）。
    仅 .vshell-char-picker 内的列表（char-panel 左栏 .vshell-char-list
    仍为横排行，不受影响） */
-.vshell-char-picker .vshell-char-list {
+.vshell-char-picker .vshell-char-list,
+.vshell-page-characters .vshell-char-list {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
   max-height: 420px;
   overflow-y: auto;
 }
-.vshell-char-picker .vshell-char-list .vshell-tag-row {
+.vshell-char-picker .vshell-char-list .vshell-tag-row,
+.vshell-page-characters .vshell-char-list .vshell-tag-row {
   width: 100%;
   height: 56px;
   flex-direction: row;
@@ -3373,7 +3764,8 @@
      之下，纯 background-color 会被图盖住不可见 → 冲突 tint 用 inset 蒙层） */
 }
 /* 名字：白字 + 投影（背景图上可读） */
-.vshell-char-picker .vshell-char-list .vshell-tag-row-name {
+.vshell-char-picker .vshell-char-list .vshell-tag-row-name,
+.vshell-page-characters .vshell-char-list .vshell-tag-row-name {
   flex: 1;
   min-width: 0;
   text-align: left;
@@ -3386,7 +3778,8 @@
   text-overflow: ellipsis;
 }
 /* 头像：圆形（长条左侧） */
-.vshell-char-picker .vshell-char-list .vshell-tag-thumb {
+.vshell-char-picker .vshell-char-list .vshell-tag-thumb,
+.vshell-page-characters .vshell-char-list .vshell-tag-thumb {
   width: 36px;
   height: 36px;
   border-radius: 50%;
@@ -3399,10 +3792,12 @@
    v0.5.6 第十二轮需求 4：**选中不改变框线颜色**——只显示对勾徽章；
    对勾改 **SVG 平直对勾**（polyline 折线，butt 线帽 + miter 连接，无弧度；
    不用 emoji ✓ 字符） */
-.vshell-char-picker .vshell-char-list .vshell-tag-row.is-current {
+.vshell-char-picker .vshell-char-list .vshell-tag-row.is-current,
+.vshell-page-characters .vshell-char-list .vshell-tag-row.is-current {
   background: transparent;
 }
-.vshell-char-picker .vshell-char-list .vshell-tag-row.is-current::after {
+.vshell-char-picker .vshell-char-list .vshell-tag-row.is-current::after,
+.vshell-page-characters .vshell-char-list .vshell-tag-row.is-current::after {
   content: "";
   position: absolute;
   top: 6px;
@@ -3418,21 +3813,24 @@
 }
 /* 冲突（复用）：红竖条 + 红 tint 蒙层（inset 大矩形盖在背景图上）+
    红字 */
-.vshell-char-picker .vshell-char-list .vshell-tag-row.is-conflict {
+.vshell-char-picker .vshell-char-list .vshell-tag-row.is-conflict,
+.vshell-page-characters .vshell-char-list .vshell-tag-row.is-conflict {
   background: transparent;
   box-shadow:
     inset 3px 0 0 var(--vscode-errorForeground),
     inset 0 0 0 999px rgba(248, 81, 73, 0.16);
   color: var(--vscode-errorForeground);
 }
-.vshell-char-picker .vshell-char-list .vshell-tag-row.is-conflict .vshell-tag-row-name {
+.vshell-char-picker .vshell-char-list .vshell-tag-row.is-conflict .vshell-tag-row-name,
+.vshell-page-characters .vshell-char-list .vshell-tag-row.is-conflict .vshell-tag-row-name {
   color: var(--vscode-errorForeground);
   font-weight: 600;
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
 }
 /* 冲突 + 选中同显：✓ 徽章 + 红竖条/红 tint/红字并存（v0.5.6 第十二轮
    需求 4：选中不改框线——只靠对勾徽章标识选中） */
-.vshell-char-picker .vshell-char-list .vshell-tag-row.is-conflict.is-current {
+.vshell-char-picker .vshell-char-list .vshell-tag-row.is-conflict.is-current,
+.vshell-page-characters .vshell-char-list .vshell-tag-row.is-conflict.is-current {
   background: transparent;
   box-shadow:
     inset 3px 0 0 var(--vscode-errorForeground),
@@ -3440,32 +3838,39 @@
 }
 /* hover：普通 = 白提亮 + focusBorder 描边；冲突 = 红 tint 加深；
    选中 = 无框线变化（只保留对勾徽章） */
-.vshell-char-picker .vshell-char-list .vshell-tag-row:hover {
+.vshell-char-picker .vshell-char-list .vshell-tag-row:hover,
+.vshell-page-characters .vshell-char-list .vshell-tag-row:hover {
   border-color: var(--vscode-focusBorder);
   box-shadow: inset 0 0 0 999px rgba(255, 255, 255, 0.08);
 }
-.vshell-char-picker .vshell-char-list .vshell-tag-row.is-conflict:hover {
+.vshell-char-picker .vshell-char-list .vshell-tag-row.is-conflict:hover,
+.vshell-page-characters .vshell-char-list .vshell-tag-row.is-conflict:hover {
   border-color: var(--vscode-errorForeground);
   box-shadow:
     inset 3px 0 0 var(--vscode-errorForeground),
     inset 0 0 0 999px rgba(248, 81, 73, 0.32);
 }
-.vshell-char-picker .vshell-char-list .vshell-tag-row.is-current:hover {
+.vshell-char-picker .vshell-char-list .vshell-tag-row.is-current:hover,
+.vshell-page-characters .vshell-char-list .vshell-tag-row.is-current:hover {
   border-color: var(--vscode-panel-border);
   box-shadow: none;
 }
 /* v0.6.30 自动角色：灰显提示（点击 = 转手动角色）；行尾「自动」小徽标 */
-.vshell-char-picker .vshell-char-list .vshell-tag-row.is-auto {
+.vshell-char-picker .vshell-char-list .vshell-tag-row.is-auto,
+.vshell-page-characters .vshell-char-list .vshell-tag-row.is-auto {
   opacity: 0.6;
 }
-.vshell-char-picker .vshell-char-list .vshell-tag-row.is-auto:hover {
+.vshell-char-picker .vshell-char-list .vshell-tag-row.is-auto:hover,
+.vshell-page-characters .vshell-char-list .vshell-tag-row.is-auto:hover {
   opacity: 0.9;
 }
 /* v0.6.63：自动角色取消（draftRemove）——红色删除线提示即将移除 */
-.vshell-char-picker .vshell-char-list .vshell-tag-row.is-remove {
+.vshell-char-picker .vshell-char-list .vshell-tag-row.is-remove,
+.vshell-page-characters .vshell-char-list .vshell-tag-row.is-remove {
   opacity: 0.55;
 }
-.vshell-char-picker .vshell-char-list .vshell-tag-row.is-remove .vshell-tag-row-name {
+.vshell-char-picker .vshell-char-list .vshell-tag-row.is-remove .vshell-tag-row-name,
+.vshell-page-characters .vshell-char-list .vshell-tag-row.is-remove .vshell-tag-row-name {
   color: var(--vscode-errorForeground, #f14c4c);
   text-decoration: line-through;
   text-decoration-color: var(--vscode-errorForeground, #f14c4c);
@@ -3687,6 +4092,38 @@
   text-align: center;
   color: var(--vscode-descriptionForeground);
   font-size: 12px;
+}
+/* ---------- v0.6.135 本地视频按引用管理：授权 / 旧复制版提示 ---------- */
+.vshell-local-perm {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 12px;
+  flex: 0 0 auto;
+}
+.vshell-local-notice,
+.vshell-local-legacy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 12px 8px;
+  padding: 8px 10px;
+  border-radius: 4px;
+  background: var(--vscode-editorWidget-background, rgba(255, 255, 255, 0.04));
+  border: 1px solid var(--vscode-widget-border, rgba(255, 255, 255, 0.08));
+}
+.vshell-local-notice-text,
+.vshell-local-legacy-text {
+  font-size: 12px;
+  color: var(--vscode-descriptionForeground);
+  flex: 1 1 auto;
+}
+.vshell-local-notice .vshell-btn,
+.vshell-local-legacy .vshell-btn {
+  height: 24px;
+  padding: 0 10px;
+  font-size: 12px;
+  flex: 0 0 auto;
 }
 
 /* ===== 视频嗅探面板（v0.5.6 第二十七轮，FetchV 式） ===== */
@@ -4080,12 +4517,706 @@ body.vshell-dragging a { pointer-events: none; }
   color: var(--vscode-foreground, #cccccc);
 }
 .vshell-group-chip-partbtn .codicon { font-size: 12px; }
-.vshell-group-tools {
+
+/* ============================================================
+ * v0.6.139 用户需求（UI 操作逻辑重构）
+ *   桌面端：右上角按钮组 → 左侧导航栏 .vshell-sidebar（图标 + 文字）
+ *   移动端：贴底通栏 → 悬浮圆角胶囊 .vshell-nav-bottombar（主页 / 我的）
+ *   两者互斥显示（移动端规则在 responsive.css ≤768 块内）
+ * ============================================================ */
+/* v0.6.151 用户需求：侧栏做成**卡片**——与 .vsc-video-card（本文件:536）/
+   .vshell-sections-group（pages.css:159）同 token（cornerRadius-large +
+   shadow-lg + sideBar-border + surface 背景）；卡片四周留白 = 设置里的
+   「卡片间距」（--vshell-card-gap，core/cardgap.js:25 写在 documentElement），
+   与内容区卡片的间距同源。窄栏（is-narrow）同样保持卡片外观。 */
+.vshell-sidebar {
+  position: fixed;
+  top: calc(56px + var(--vshell-card-gap, 6px));   /* 顶栏之下 + 卡片间距 */
+  left: var(--vshell-card-gap, 6px);
+  bottom: var(--vshell-card-gap, 6px);
+  width: 168px;
+  z-index: 55;               /* 低于导航栏(60)，高于页面内容 */
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 8px;
+  overflow-y: auto;
+  border: 1px solid var(--vscode-sideBar-border, var(--vscode-panel-border, transparent));
+  border-radius: var(--vscode-cornerRadius-large);
+  background: var(--vscode-surface-background, #181818);
+  box-shadow: var(--vscode-shadow-lg);
+  color: var(--vscode-surface-foreground, var(--vscode-foreground));
+}
+.vshell .vshell-sidebar-item {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 36px;
+  padding: 0 10px;
+  box-sizing: border-box;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  /* a 与 button 同款：base.css 的 .vshell a / .vshell button 是 (0,1,1)，
+     故本组选择器统一带 .vshell 前缀（(0,2,0)）——否则 <a> 项拿到链接蓝、
+     <button> 项被重置 padding，两类混排必然不一致 */
+  appearance: none;
+  -webkit-appearance: none;
+  color: var(--vscode-foreground);
+  font-family: inherit;
+  font-size: 13px;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.vshell .vshell-sidebar-item:hover {
+  background: var(--vscode-list-hoverBackground, rgba(255, 255, 255, 0.06));
+}
+.vshell .vshell-sidebar-item.is-active {
+  background: var(--vscode-list-activeSelectionBackground, rgba(255, 255, 255, 0.09));
+  color: var(--vscode-list-activeSelectionForeground, var(--vscode-foreground));
+}
+.vshell .vshell-sidebar-item .codicon {
+  flex: 0 0 auto;
+  width: 18px;
+  font-size: 17px;
+  text-align: center;
+}
+.vshell .vshell-sidebar-label {
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.vshell-sidebar-divider {
+  flex: 0 0 auto;
+  height: 1px;
+  margin: 6px 6px;
+  background: var(--vscode-panel-border);
+  opacity: 0.8;
+}
+/* 悬浮底栏：桌面隐藏（≤768px 由 responsive.css 打开） */
+.vshell-nav-bottombar { display: none; }
+/* v0.6.198：移动端底部 dock（中心导航条 + 左右两颗圆钮）——桌面整颗隐藏，
+   两颗圆钮留在导航栏原位（navbar.js 的 applyDock 按 768 断点搬运 DOM） */
+.vshell-nav-dock { display: none; }
+
+/* ---------- v0.6.145 用户需求：侧栏「宽栏 / 窄栏」切换 ----------
+   窄栏 = 56px 纯图标（.vshell-sidebar.is-narrow），内容区让位同步收窄。
+   状态由 navbar.js 写 store 键 sidebarCollapsed（非会话缓存类 → 跨进程保留）。 */
+.vshell-sidebar.is-narrow {
+  width: 56px;
+  padding: 10px 4px;             /* 收内边距，图标仍在中心 */
+}
+.vshell-sidebar.is-narrow .vshell-sidebar-label {
+  display: none;                 /* 窄栏只留图标，靠 title 提示 */
+}
+.vshell .vshell-sidebar.is-narrow .vshell-sidebar-item {
+  justify-content: center;
+  gap: 0;
+  padding: 0;
+}
+.vshell-sidebar-toggle {
+  color: var(--vscode-descriptionForeground);   /* 与导航项区分：次要动作 */
+}
+/* 内容让位随侧栏收窄。只在桌面断点生效（≤768 侧栏 display:none，让位本就是 0）。
+   body 前缀把本组提到 (0,2,1)/(0,3,1)，压过 responsive.css 里
+   .vshell-outlet (0,1,0) 与 .vshell-outlet:has(.vshell-feed) (0,2,0)——
+   否则 ≤1080 断点那条 padding 简写会把左侧让位重置为 0（v0.6.144 修过的坑）。 */
+@media (min-width: 769px) {
+  /* v0.6.151：窄栏也是卡片，让位同为「间距 + 56 + 间距」 */
+  body.vshell-rail-narrow .vshell-outlet { padding-left: calc(56px + 2 * var(--vshell-card-gap, 6px)); }
+  body.vshell-rail-narrow .vshell-outlet:has(.vshell-feed) { padding-left: calc(56px + 2 * var(--vshell-card-gap, 6px)); }
+}
+
+/* ---------- 「我的」页（v0.6.139：待看/收藏/本地/下载/角色/设置 聚合） ---------- */
+.vshell-page-mine {
+  max-width: 760px;
+  margin-left: auto;
+  margin-right: auto;
+}
+.vshell-mine-hero {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin: 10px 0 4px;
+  padding: 14px 16px;
+  border: 1px solid var(--vscode-panel-border);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.04);
+}
+.vshell.theme-light .vshell-mine-hero { background: rgba(0, 0, 0, 0.03); }
+.vshell-mine-hero-stats { display: flex; flex: 1; gap: 22px; }
+.vshell-mine-stat { display: flex; flex-direction: column; gap: 2px; }
+.vshell-mine-stat-num {
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+.vshell-mine-stat-label {
+  font-size: var(--vscode-fontSize-label2);
+  color: var(--vscode-descriptionForeground);
+}
+.vshell-mine-hero-ver {
+  font-size: var(--vscode-fontSize-label2);
+  color: var(--vscode-descriptionForeground);
+}
+.vshell-mine-group { margin-top: 16px; }
+.vshell-mine-group-title {
+  padding: 0 4px 6px;
+  font-size: var(--vscode-fontSize-label2);
+  color: var(--vscode-descriptionForeground);
+}
+.vshell-mine-list {
+  border: 1px solid var(--vscode-panel-border);
+  border-radius: 12px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.03);
+}
+.vshell.theme-light .vshell-mine-list { background: rgba(0, 0, 0, 0.02); }
+.vshell .vshell-mine-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  height: 48px;
+  padding: 0 14px;
+  box-sizing: border-box;
+  border: 0;
+  border-bottom: 1px solid var(--vscode-panel-border);
+  background: transparent;
+  /* 同上：<a> 行与 <button> 行必须同款（否则链接蓝 vs 前景灰） */
+  appearance: none;
+  -webkit-appearance: none;
+  color: var(--vscode-foreground);
+  font-family: inherit;
+  font-size: 14px;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+}
+.vshell .vshell-mine-row:last-child { border-bottom: 0; }
+.vshell .vshell-mine-row:hover {
+  background: var(--vscode-list-hoverBackground, rgba(255, 255, 255, 0.05));
+}
+.vshell .vshell-mine-row .codicon {
+  font-size: 18px;
+  color: var(--vscode-descriptionForeground);
+}
+.vshell .vshell-mine-row-label { flex: 1; }
+.vshell .vshell-mine-row-count {
+  margin-right: 2px;
+  font-size: 13px;
+  color: var(--vscode-descriptionForeground);
+  font-variant-numeric: tabular-nums;
+}
+.vshell .vshell-mine-row-arrow { font-size: 16px; opacity: 0.7; }
+
+/* ---------- v0.6.147 用户需求：角色列表独立页（#/characters，原浮窗） ----------
+   长条样式与浮窗共用（上方规则已同时套到 .vshell-page-characters）；
+   这里只覆盖「独立页」与「浮窗」不同之处：不吃浮窗的高度上限（页面自己滚）、
+   列数随宽度自适应、页头控制区右对齐。 */
+.vshell-page-characters .vshell-chars-body {
+  margin-top: 6px;
+}
+.vshell-chars-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+.vshell-page-characters .vshell-char-list2 {
+  max-height: none;
+  overflow: visible;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 10px;
+}
+
+/* ============================================================
+ * 设置页重设计（v0.6.152 用户需求「重新设计设置页的ui」）
+ * 卡片 token 与侧栏/分类卡/视频卡一致：sideBar-border +
+ * cornerRadius-large + surface-background + shadow-lg；
+ * 卡片间距用用户可调的 --vshell-card-gap（与全局卡片体系联动）
+ * ============================================================ */
+.vshell-settings-page {
+  max-width: none;                 /* 覆盖旧版 560px：网格需要铺开 */
+}
+.vshell-settings-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: var(--vshell-card-gap, 6px);
+  align-items: start;
+  padding-bottom: 24px;
+}
+.vshell-settings-card {
+  border: 1px solid var(--vscode-sideBar-border, var(--vscode-panel-border, transparent));
+  border-radius: var(--vscode-cornerRadius-large);
+  background: var(--vscode-surface-background, #181818);
+  box-shadow: var(--vscode-shadow-lg);
+  overflow: hidden;
+}
+.vshell-settings-card.is-wide { grid-column: 1 / -1; }
+.vshell-settings-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--vscode-sideBar-border, var(--vscode-panel-border, transparent));
+  font-size: 13px;
+  font-weight: 600;
+}
+.vshell-settings-card-head .codicon {
+  font-size: 15px;
+  color: var(--vscode-descriptionForeground);
+}
+.vshell-settings-card-hint {
+  margin-left: auto;
+  font-size: var(--vscode-fontSize-label2);
+  font-weight: 400;
+  color: var(--vscode-descriptionForeground);
+}
+.vshell-settings-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 14px;
+}
+/* 行：左（标签 + 说明）右（控件） */
+.vshell-set-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.vshell-set-left { min-width: 0; }
+.vshell-set-label { font-size: 13px; }
+.vshell-set-hint {
+  margin-top: 2px;
+  font-size: var(--vscode-fontSize-label2);
+  color: var(--vscode-descriptionForeground);
+}
+.vshell-set-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.vshell-set-block .vshell-settings-range { width: 100%; }
+.vshell-set-val {
+  flex: 0 0 auto;
+  min-width: 48px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--vscode-list-hoverBackground, rgba(255, 255, 255, 0.06));
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  color: var(--vscode-foreground);
+}
+/* 分段控件（单选组） */
+.vshell-seg {
+  display: inline-flex;
+  flex: 0 0 auto;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 8px;
+  background: var(--vscode-list-hoverBackground, rgba(255, 255, 255, 0.06));
+}
+.vshell-seg-item {
+  appearance: none;
+  -webkit-appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--vscode-descriptionForeground);
+  font: inherit;
+  font-size: 12px;
+  padding: 5px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+.vshell-seg-item:hover { color: var(--vscode-foreground); }
+.vshell-seg-item.is-active {
+  background: var(--vscode-button-background, #0078d4);
+  color: var(--vscode-button-foreground, #fff);
+}
+/* 开关 */
+.vshell-toggle {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: 0 0 auto;
+  position: relative;
+  width: 34px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: var(--vscode-list-hoverBackground, #2a2d2e);
+  cursor: pointer;
+  transition: background 140ms ease;
+}
+.vshell-toggle-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--vscode-foreground, #ccc);
+  transition: transform 140ms ease, background 140ms ease;
+}
+.vshell-toggle.is-on { background: var(--vscode-button-background, #0078d4); }
+.vshell-toggle.is-on .vshell-toggle-knob {
+  transform: translateX(14px);
+  background: var(--vscode-button-foreground, #fff);
+}
+/* 数据源卡（v0.6.153 用户需求：一源一卡、去前置开关、不显示插件路径、
+   宽度贴合内容 —— flex-wrap 让卡片按内容宽排布并自动换行）
+   v0.6.154 用户需求：预取倍率 k 独占一行，不与数据源卡片同排 */
+.vshell-settings-src-k { display: block; }
+.vshell-settings-src-divider {
+  height: 1px;
+  background: var(--vscode-sideBar-border, var(--vscode-panel-border, rgba(128, 128, 128, 0.35)));
+}
+.vshell-settings-src-add { display: flex; }
+.vshell-settings-src-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--vshell-card-gap, 6px);
+}
+.vshell-src-card {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 152px;
+  padding: 10px 12px;
+  border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.35));
+  border-radius: var(--vscode-cornerRadius-large);
+  background: var(--vscode-surface-background, #181818);
+  box-shadow: var(--vscode-shadow-lg);
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.vshell-src-card:hover { background: var(--vscode-list-hoverBackground, rgba(255, 255, 255, 0.05)); }
+.vshell-src-card.is-on {
+  border-color: var(--vscode-focusBorder);
+  background: var(--vscode-list-hoverBackground, rgba(255, 255, 255, 0.05));
+}
+.vshell-src-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.vshell-src-check {
+  flex: 0 0 auto;
+  width: 13px;
+  font-size: 12px;
+  color: var(--vscode-descriptionForeground);
+}
+.vshell-src-card.is-on .vshell-src-check { color: var(--vscode-focusBorder, #0078d4); }
+.vshell-src-name {
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vshell-src-card:not(.is-on) .vshell-src-name { color: var(--vscode-descriptionForeground); }
+.vshell-src-tag {
+  flex: 0 0 auto;
+  margin-left: auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  color: var(--vscode-descriptionForeground);
+  background: var(--vscode-list-hoverBackground, rgba(255, 255, 255, 0.06));
+}
+.vshell-src-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+/* 按钮行 */
+.vshell-settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+/* 关于行 */
+.vshell-settings-about-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--vscode-descriptionForeground);
+}
+
+/* v0.6.170 用户需求：侧栏「设置」固定到最底——栏是 flex column，
+   给「设置」前那条分隔线加 margin-top:auto，把分隔线+设置一起推到底部 */
+.vshell-sidebar > .vshell-sidebar-divider:nth-last-child(2) {
+  margin-top: auto;
+}
+/* ---------- v0.6.170 自绘标题栏三键（系统标题栏已隐藏，见 main.dart） ----------
+   Windows 风格：44px 宽、铺满导航栏高度、关闭键悬停变红（Win11 #c42b1c）。
+   按钮选择器带 .vshell 前缀升到 (0,2,0) + appearance:none——否则被 base.css 的
+   .vshell button (0,1,1) 重置（同「a/button 分色」那次的坑）。 */
+.vshell-win-controls {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: stretch;
+  height: 100%;
+  margin-left: auto;          /* 钉在导航栏最右（center 已 flex:1 时为无操作） */
+  /* v0.6.201：≤768px 把三键**收起**（responsive.css，不用 display:none）以便动画；
+     max-width 是收起动画的上限（3×44 = 132 足够）。 */
+  max-width: 200px;
+  transition: max-width 220ms cubic-bezier(0.4, 0, 0.2, 1), opacity 160ms ease,
+    visibility 0s linear 0s;
+}
+.vshell .vshell-win-btn {
+  flex: 0 0 auto;             /* v0.6.201：收起时整组被裁剪，别把三个键挤变形 */
+  width: 44px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--vscode-foreground);
+  font-size: 14px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: default;
+  appearance: none;
+  -webkit-appearance: none;
+  transition: background 0.1s ease, color 0.1s ease;
+}
+.vshell .vshell-win-btn:hover {
+  background: var(--vscode-list-hoverBackground, rgba(255, 255, 255, 0.08));
+}
+.vshell .vshell-win-close:hover {
+  background: #c42b1c;
+  color: #ffffff;
+}
+/* 有自绘三键时导航栏右侧不留内边距（关闭键贴窗口右上角，与系统一致） */
+.vshell-navbar.has-win-controls { padding-right: 0; }
+/* ---------- v0.6.171 用户需求：侧栏展开/收起要有动画 ----------
+   宽度与「内容区左侧让位」同步过渡：让位落在 .vshell-outlet 的 padding-left 上
+   （含 body.vshell-rail-narrow 的覆盖与刷页变体，都是同一个属性），
+   一处 transition 就能让侧栏与内容一起滑动，避免一个滑、一个瞬移。 */
+.vshell-sidebar { transition: width 0.18s ease, padding 0.18s ease; }
+.vshell-outlet { transition: padding-left 0.18s ease; }
+/* ---------- v0.6.174 用户需求：顶部「详情 ↔ 抖音刷」切换键放在**卡片布局键旁边** ----------
+   v0.6.163 起它就在导航栏左端、紧跟布局键；v0.6.170 加三键后曾被挤到三键右边，
+   v0.6.171 修好 DOM 顺序（cross 在三键之前），v0.6.173 我误给它加了 auto 外边距
+   推到最右 → 用户要求回到「与切换视频墙卡片样式的按钮并排」。
+   现在：.vshell-nav-cross 不带任何外边距（自然流，紧跟布局键），
+   三键自己 margin-left:auto 钉最右。 */
+/* ===== v0.6.251 用户需求：快速回到顶部按钮（有视频墙 + 已滚动的页面） ===== */
+.vshell-totop {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  z-index: 60;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid var(--vscode-widget-border, rgba(128, 128, 128, 0.35));
+  background: var(--vscode-editorWidget-background, #252526);
+  color: var(--vscode-foreground, #cccccc);
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.38);
+  cursor: pointer;
+  opacity: 0;
+  transform: translateY(10px) scale(0.96);
+  pointer-events: none;
+  transition: opacity 0.18s ease, transform 0.18s ease, background 0.12s ease;
+}
+.vshell-totop.is-shown { opacity: 1; transform: none; pointer-events: auto; }
+.vshell-totop:hover { background: var(--vscode-toolbar-hoverBackground, rgba(255, 255, 255, 0.12)); }
+.vshell-totop:focus-visible { outline: 1px solid var(--vscode-focusBorder, #007fd4); outline-offset: 2px; }
+.vshell-totop .codicon { font-size: 16px; line-height: 1; }
+/* 移动端底部 dock（responsive.css @media max-width:768px）占位 */
+@media (max-width: 768px) {
+  .vshell-totop { right: 14px; bottom: 86px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .vshell-totop { transition: none; }
+}
+
+/* ============================================================
+ * v0.6.254/259 详情页「多源管理」重做（用户需求）
+ *  原话①：「每个源显示其所属数据源、时长、标题前几个字，然后不要显示"源x"；
+ *         然后此行最右侧显示一个设置按钮，用于设置当前组的标题和封面」
+ *  原话②（v0.6.259 澄清）：「大体应该还是原来那种一排显示多个数据源的形式，
+ *         只是数据源胶囊的样式要变」→ 形态仍是**一排横向胶囊**（不是竖排列表）。
+ *  结构：.vshell-detail-srcbar > .vshell-srcbar-list（一排 flex-wrap 胶囊行）
+ *                                 ├ .vshell-srcrow × N
+ *                                 └ .vshell-srcbar-tools（margin-left:auto → 行末）
+ *  旧类 .vshell-detail-actions-srcs / .vshell-detail-srcs-grid / .vshell-group-chip
+ *  保留未删（其它入口可能仍在用），新 UI 全部走下面这套。
+ * ============================================================ */
+.vshell-detail-srcbar {
+  /* ★v0.6.261 用户要求：「胶囊的位置要放到"待看""收藏"那些按钮同一行右端」——
+     flex:0 1 auto + margin-left:auto：与操作按钮**同一行**并被推到最右端。
+     操作行是 flex-wrap:wrap（pages.css .vshell-detail-actions），放不下时本块整块折到
+     下一行、仍靠右端；因此不再需要分隔线与上边距。
+     ★仍然必须留在操作行**内部**——renderDetail 会连同操作行一起 removeChild/append 搬动。 */
+  flex: 0 1 auto;
+  min-width: 0;
+  box-sizing: border-box;
+  margin: 0 0 0 auto;
+  padding: 0;
+}
+.vshell-srcbar-tools {
+  margin-left: auto;                 /* ★用户要求：设置按钮在这一行最右侧 */
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.vshell-srcbar-set {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border: 1px solid var(--vscode-sideBar-border, rgba(128, 128, 128, 0.35));
+  border-radius: 4px;
+  background: transparent;
+  color: var(--vscode-foreground, #cccccc);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.vshell-srcbar-set:hover {
+  background: var(--vscode-list-hoverBackground, rgba(128, 128, 128, 0.15));
+  border-color: var(--vscode-focusBorder, #007fd4);
+}
+.vshell-srcbar-set .codicon { font-size: 13px; }
+/* v0.6.259：一排多颗胶囊（换行时自动折到下一行，工具仍在最后一行最右） */
+.vshell-srcbar-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+/* 单颗数据源胶囊 = **数据源名 + 时长**（v0.6.259 一排横向胶囊；v0.6.260 撤掉标题与
+   片段开关 → 单颗 ~100px，6 个源也排得进同一排；★不再有「源N」） */
+.vshell-srcrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  height: 28px;
+  box-sizing: border-box;
+  padding: 0 10px;
+  border: 1px solid var(--vscode-sideBar-border, rgba(128, 128, 128, 0.3));
+  border-radius: 999px;
+  background: transparent;
+  color: var(--vscode-foreground, #cccccc);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.vshell-srcrow:hover { background: var(--vscode-list-hoverBackground, rgba(128, 128, 128, 0.12)); }
+.vshell-srcrow.is-active {
+  border-color: var(--vscode-focusBorder, #007fd4);
+  background: var(--vscode-list-activeSelectionBackground, #094771);
+  color: var(--vscode-list-activeSelectionForeground, #ffffff);
+}
+.vshell-srcrow:focus-visible { outline: 1px solid var(--vscode-focusBorder, #007fd4); outline-offset: 1px; }
+/* 本地副本胶囊：绿边 + 文件图标（紧随其下载来源那颗胶囊之后） */
+.vshell-srcrow.is-local { border-color: var(--vscode-terminal-ansiGreen, #89d185); }
+.vshell-srcrow-icon { font-size: 12px; opacity: 0.85; }
+.vshell-srcrow-src {
+  flex: none;
+  font-weight: 600;
+}
+.vshell-srcrow-dur {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  color: var(--vscode-descriptionForeground, #9d9d9d);
+}
+.vshell-srcrow.is-active .vshell-srcrow-dur { color: inherit; opacity: 0.85; }
+/* v0.6.260 用户要求：「源胶囊既不要显示标题、也不要显示最右端的调整"片段""完整"
+   的标识按钮」→ 胶囊只剩 [数据源名][时长]，标题改走 `row.title` 悬浮提示（detail.js
+   fillRow）。`.vshell-srcrow-title` / `.vshell-srcrow-partbtn` 两条规则随之删除。 */
+
+/* ===== 聚合卡片设置弹窗（标题 + 封面） ===== */
+.vshell-grpmeta-box { width: min(520px, 92vw); }
+.vshell-grpmeta-field {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-top: 12px;
+}
+.vshell-grpmeta-label {
+  flex: none;
+  width: 34px;
+  padding-top: 6px;
+  font-size: 12px;
+  color: var(--vscode-descriptionForeground, #9d9d9d);
+}
+.vshell-grpmeta-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  box-sizing: border-box;
+  padding: 0 8px;
+  border: 1px solid var(--vscode-input-border, rgba(128, 128, 128, 0.35));
+  border-radius: 4px;
+  background: var(--vscode-input-background, rgba(0, 0, 0, 0.25));
+  color: var(--vscode-input-foreground, var(--vscode-foreground, #ccc));
+  font-size: 13px;
+}
+.vshell-grpmeta-input:focus { outline: 1px solid var(--vscode-focusBorder, #007fd4); }
+.vshell-grpmeta-covers {
+  flex: 1 1 auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.vshell-grpmeta-cover {
+  flex: none;
+  width: 96px;
+  height: 60px;
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--vscode-sideBar-border, rgba(128, 128, 128, 0.35));
+  border-radius: 4px;
+  background: rgba(128, 128, 128, 0.12);
+  color: var(--vscode-descriptionForeground, #9d9d9d);
+  cursor: pointer;
+}
+.vshell-grpmeta-cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.vshell-grpmeta-cover:hover { border-color: var(--vscode-focusBorder, #007fd4); }
+.vshell-grpmeta-cover.is-picked {
+  border-color: var(--vscode-focusBorder, #007fd4);
+  box-shadow: 0 0 0 2px var(--vscode-focusBorder, #007fd4);
+}
+.vshell-grpmeta-foot {
   display: flex;
   justify-content: flex-end;
-  padding: 0 16px 8px;
+  gap: 8px;
+  margin-top: 16px;
 }
-.vshell-group-tools .vshell-btn {
-  padding: 3px 10px;
-  font-size: 12px;
+@media (max-width: 768px) {
+  .vshell-srcbar-list { gap: 5px; }
+  .vshell-srcrow { height: 26px; padding: 0 8px; gap: 5px; }
+  .vshell-grpmeta-cover { width: 76px; height: 48px; }
 }

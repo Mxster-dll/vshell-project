@@ -92,6 +92,11 @@ Future<void> main(List<String> args) async {
   if (true) {
     // 窗口：1440x900，深色背景；用户需求：不限制窗口最小宽度（移动端适配）
     await windowManager.ensureInitialized();
+    // v0.6.170 用户需求：取消系统标题栏——隐藏原生标题栏（**保留窗口边框**，
+    // 仍可拖边缩放/贴边分屏），三键（最小化/最大化/关闭）由 web 自绘导航栏
+    // 右上角接管（见 web_bridge 的 win* 方法 + navbar.js 的 .vshell-win-controls）；
+    // windowButtonVisibility:false 才真的不画系统三键。
+    await windowManager.setTitleBarStyle(TitleBarStyle.hidden, windowButtonVisibility: false);
     const winSize = Size(1440, 900);
     await windowManager.setSize(winSize);
     await windowManager.center();
@@ -108,7 +113,7 @@ Future<void> main(List<String> args) async {
       WebviewShell(
         // 虚拟主机映射（https://app.local → install/web/）：不依赖 http server，
         // 页面/脚本/fixtures 全部由 WebView2 原生映射提供（自包含可分发）
-        url: 'https://app.local/app.html?v=0.6.100',
+        url: 'https://app.local/app.html?v=0.6.261',
         source: AcfunSource(),
         probeDl: args.contains('--probe-dl'),
         probeAbr: args.contains('--probe-abr'),
@@ -184,6 +189,8 @@ Future<void> main(List<String> args) async {
   directVideoId ??= Platform.environment['VSHELL_VIDEO'];
   // 窗口：1440x900，不限制最小宽度（用户需求：移动端适配）
   await windowManager.ensureInitialized();
+  // v0.6.170：同样取消系统标题栏（说明见 WebviewShell 路径）
+  await windowManager.setTitleBarStyle(TitleBarStyle.hidden, windowButtonVisibility: false);
   const winSize = Size(1440, 900);
   // 直接设置并显示（waitUntilReadyToShow 事件偶发丢失导致窗口卡在屏外隐藏态）
   await windowManager.setSize(winSize);
@@ -403,6 +410,25 @@ class _WebviewShellState extends State<WebviewShell> with WindowListener {
     super.dispose();
   }
 
+  /// v0.6.170 自绘标题栏：窗口最大化状态变化 → 推给 web（三键图标要跟着在
+  /// 最大化/还原之间切换）。web 侧入口 window.__VS_WIN_STATE__(bool) 由
+  /// navbar.js 注册；未注册时静默忽略。
+  void _pushWinState() {
+    windowManager.isMaximized().then((max) {
+      _controller
+          .executeScript(
+            'window.__VS_WIN_STATE__ && window.__VS_WIN_STATE__(${max ? 'true' : 'false'});',
+          )
+          .catchError((_) => null);
+    }).catchError((_) => null);
+  }
+
+  @override
+  void onWindowMaximize() => _pushWinState();
+
+  @override
+  void onWindowUnmaximize() => _pushWinState();
+
   /// 窗口失焦：延迟后检查前台是否被插件 message-only 窗口抢走，是则恢复
   @override
   void onWindowBlur() {
@@ -464,6 +490,14 @@ class _WebviewShellState extends State<WebviewShell> with WindowListener {
         );
       } catch (_) {}
       await _controller.initialize();
+      // v0.6.105 视频/页面全屏 ↔ 宿主窗口全屏联动：HTML 侧 requestFullscreen/
+      // exitFullscreen（播放器 root / feed 容器）会触发 WebView2 的
+      // ContainsFullScreenElementChanged → webview_windows 0.4.0 以 bool 流上报。
+      // 全屏元素铺满 WebView 客户区，窗口随之全屏 → 视频铺满整个屏幕；
+      // 退出全屏（按钮/Esc）窗口同步还原。
+      _controller.containsFullScreenElementChanged.listen((full) {
+        windowManager.setFullScreen(full).catchError((_) {});
+      });
       // 背景：页面 body 本身就是 #181818，这里用透明——WebView2 纹理
       // 直接合成到 Flutter 窗口（闪动修复曾改不透明，疑似导致纹理黑屏）
       await _controller.setBackgroundColor(Colors.transparent);

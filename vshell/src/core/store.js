@@ -247,6 +247,10 @@
     if (!sync || typeof sync !== 'object') return 0;
     var n = 0;
     Object.keys(sync).forEach(function (k) {
+      // v0.6.116 会话缓存不回流：第①类（wall./videos./searchCache./
+      // shots 系列）不得经宿主快照在下一进程里复活，否则「关闭即清空」
+      // 等于白做（需求 FR-5.13）
+      if (isSessionCacheKey(k)) return;
       var full = SCOPED_BASES.indexOf(k) >= 0 ? scopedKey(k) : (PREFIX + k);
       if (full in mem) return;          // 本地优先
       try {
@@ -257,6 +261,95 @@
       } catch (e) { /* noop */ }
     });
     return n;
+  }
+
+  // ============================================================
+  // v0.6.116 会话缓存：生存期 = 应用进程（用户规则）
+  //   规则：「所有缓存都不用长期缓存，每次关闭应用（以后台进程被清为分界）
+  //   就清空」——下次启动不得读到上一进程的缓存键。
+  //   判据：sessionStorage 是**渲染器会话级**（WebView2 / Android WebView
+  //   进程结束即空）。2026-09-25 实测：重启桌面包后 sessionStorage.length=0
+  //   而 localStorage 完整保留 → 标记缺失 = 新进程 = 清空第①类。
+  //   若宿主将来注入 window.__VS_BOOT_ID__（进程标识），以它为准（更强，
+  //   见 docs/多数据源-需求规格.md FR-5.12 的实现口径）。
+  //   分类依据：同上文档 §4 FR-5A 数据分类表。
+  // ============================================================
+  var SESSION_KEY = 'vshell.session';
+  // ① 会话缓存（每次启动清空）——按裸键（无 'vshell.' 前缀）匹配
+  var CACHE_EXACT = ['shots', '17c.base'];
+  var CACHE_PREFIXES = ['wall.', 'videos.', 'searchCache.', 'shots3.',
+    'scanned.', 'played.'];
+  // 例外（保留）：适配器**学到的可用入口表**（17c.known，最多 6 条）不是
+  // 内容缓存——清掉会让 17c 冷启动只能靠写死的锚点（站点域名天天轮换），
+  // 反而把「数据源坏了」这个老故障请回来。它是小而有价值的运行时记忆。
+  var CACHE_KEEP = ['17c.known'];
+
+  /** 是否第①类会话缓存键（接受裸键或带 'vshell.' 全键） */
+  function isSessionCacheKey(bare) {
+    var k = String(bare == null ? '' : bare);
+    if (!k) return false;
+    if (k.indexOf(PREFIX) === 0) k = k.slice(PREFIX.length);
+    if (CACHE_KEEP.indexOf(k) >= 0) return false;
+    if (CACHE_EXACT.indexOf(k) >= 0) return true;
+    for (var i = 0; i < CACHE_PREFIXES.length; i++) {
+      if (k.indexOf(CACHE_PREFIXES[i]) === 0) return true;
+    }
+    return false;
+  }
+
+  /** 宿主副本删除：__VS_STORE_BRIDGE__.del 需要**裸键**（Dart 侧自行补
+   *  'vshell.' 前缀）；传全键会变成 vshell.vshell.xxx —— **静默空操作**
+   *  （v0.6.116 修复 B1：清缓存只清了一半、宿主副本残留还会经快照回流）。 */
+  function bridgeDel(key) {
+    var bare = String(key == null ? '' : key);
+    if (bare.indexOf(PREFIX) === 0) bare = bare.slice(PREFIX.length);
+    if (!bare) return false;
+    try {
+      var br = window.__VS_STORE_BRIDGE__;
+      if (br && br.del) { br.del(bare); return true; }
+    } catch (e) { /* noop */ }
+    return false;
+  }
+
+  /** 清空全部会话缓存：mem 索引 + localStorage + 宿主副本；
+   *  返回 {count, bytes, keys}（bytes 为 UTF-16 近似值） */
+  function purgeSessionCaches() {
+    var hit = {};
+    Object.keys(mem).forEach(function (fk) {
+      if (isSessionCacheKey(fk)) hit[fk] = true;
+    });
+    try {
+      for (var i = localStorage.length - 1; i >= 0; i--) {
+        var lk = localStorage.key(i);
+        if (lk && isSessionCacheKey(lk)) hit[lk] = true;
+      }
+    } catch (e) { /* noop */ }
+    var keys = Object.keys(hit);
+    var bytes = 0;
+    keys.forEach(function (fk) {
+      try {
+        var raw = mem[fk];
+        if (raw === undefined) { try { raw = localStorage.getItem(fk); } catch (e2) { raw = null; } }
+        if (typeof raw === 'string') bytes += raw.length * 2;
+        delete mem[fk];
+        try { localStorage.removeItem(fk); } catch (e3) { /* 配额/权限 */ }
+        bridgeDel(fk);   // 无前缀遗留键 → Dart 侧补前缀后正好对齐逻辑键
+      } catch (e) { /* noop */ }
+    });
+    return { count: keys.length, bytes: bytes, keys: keys };
+  }
+
+  /** 启动闸门：新进程会话 → 清空第①类缓存。返回 {fresh, purged|null}。
+   *  幂等：同会话内重复调用只查标记；标记先写后清，避免清空异常时反复清。 */
+  function ensureSession() {
+    var token = '';
+    try { token = String(window.__VS_BOOT_ID__ || ''); } catch (e) { token = ''; }
+    var prev = null;
+    try { prev = sessionStorage.getItem(SESSION_KEY); } catch (e) { /* noop */ }
+    var fresh = token ? (prev !== token) : !prev;
+    if (!fresh) return { fresh: false, purged: null };
+    try { sessionStorage.setItem(SESSION_KEY, token || ('t' + Date.now())); } catch (e) { /* noop */ }
+    return { fresh: true, purged: purgeSessionCaches() };
   }
 
   V.store = {
@@ -270,5 +363,10 @@
     importJSON: importJSON,
     downloadJSON: downloadJSON,
     importFromFile: importFromFile,
+    // v0.6.116 会话缓存（FR-5.12）+ 桥删除（B1）
+    bridgeDel: bridgeDel,
+    isSessionCacheKey: isSessionCacheKey,
+    purgeSessionCaches: purgeSessionCaches,
+    ensureSession: ensureSession,
   };
 })();

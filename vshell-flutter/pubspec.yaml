@@ -2,7 +2,7 @@ name: vshell
 description: "vshell — 通用视频网站桌面应用（Flutter），内置 AcFun 数据源（m3u8）"
 publish_to: 'none'
 
-version: 0.1.0+1
+version: 0.6.261+261
 
 environment:
   sdk: ^3.10.7
@@ -63,3 +63,4 @@ flutter:
     - family: codicon
       fonts:
         - asset: assets/codicon.ttf
+

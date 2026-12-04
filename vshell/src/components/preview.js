@@ -122,15 +122,28 @@
   function attach(video, playInfo, onReady) {
     if (!playInfo) return;
     // v0.5.6 第十四轮需求 2：本地视频直链（type:'url'，objectURL）
-    if (playInfo.type === 'url' || playInfo.type === 'durl') {
-      var u = playInfo.type === 'url'
+    // v0.6.197：**type:'hls'（m3u8 直链，AcFun 桥返回）也必须走这条直链分支**——
+    // 旧实现只认 url/durl，'hls' 于是掉进下面的 DASH 分支 → `V.player.buildMpd()`
+    // 读 `playInfo.video` 抛 `TypeError: Cannot read properties of undefined
+    // (reading 'video')`（每悬停一条 AcFun 卡就报一次，且预览永远不播）。
+    // detail.js:1031 / feed.js:1100 / downloader.js:144 早就认 'hls'，只有 preview 漏改
+    // ——与 player.js v0.6.129 的 blob/HLS 漏改属同一类。
+    var isHlsType = playInfo.type === 'hls';
+    if (playInfo.type === 'url' || playInfo.type === 'durl' || isHlsType) {
+      var u = playInfo.type === 'url' || isHlsType
         ? playInfo.url
         : (playInfo.durl && playInfo.durl[0] && (playInfo.durl[0].url || playInfo.durl[0].backup_url));
       if (!u) return;
       // v0.6.1：m3u8（HLS）不能喂给原生 <video>（会闪黑——poster 被 src 顶掉
       // 又因无法解码 HLS 而黑屏）→ 走 hls.js（与 detail player 同路径）。
+      // v0.6.197：**blob: 不再无条件走 hls.js**（同 player.js v0.6.129 口径）——
+      // 本地视频的直链是 URL.createObjectURL(file) 的 blob: MP4，被当 m3u8 喂进
+      // hls.js 会 fatal（manifestParsingError）→ onReady(video,true) → pause()
+      // ⇒ 本地卡悬停永不预览。只有 URL 以 .m3u8 结尾、适配器声明 type:'hls'，
+      // 或显式 playInfo.hls===true 才用 hls.js；其余交原生 <video>。
+      var _isM3u8 = /\.m3u8(\?|#|$)/i.test(u);
       if (typeof Hls !== 'undefined' && Hls.isSupported() &&
-          (/\.m3u8(\?|#|$)/i.test(u) || /^blob:/i.test(u))) {
+          (_isM3u8 || isHlsType || playInfo.hls === true)) {
         destroyHlsPreview();
         var hls = new Hls();
         hls.on(Hls.Events.ERROR, function (e, d) {

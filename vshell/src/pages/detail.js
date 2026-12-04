@@ -59,19 +59,13 @@
     page.appendChild(contentBox);
     var layout = null, main = null, side = null;
 
-    // v0.6.12：返回按钮 + 操作行（待看/收藏/下载/重新识别）**静态框架**——
+    // v0.6.12：操作行（待看/收藏/下载/重新识别）**静态框架**——
     // 不随详情加载出现，加载中也可见可用；操作按钮在详情未就绪时点击
     // 记录意图（pendingAction），详情到达后自动执行
-    var backBtn = V.utils.el('button', {
-      className: 'vshell-icon-btn vshell-detail-back',
-      type: 'button', title: '返回', 'aria-label': '返回',
-      onclick: function () {
-        window.__VS_KEEP_SCROLL__ = true;
-        if (history.length > 1) history.back();
-        else V.router.nav('/');
-      },
-    }, V.utils.el('span', { className: 'codicon codicon-arrow-left' }));
-    page.appendChild(backBtn);
+    /* v0.6.211 用户需求：详情页原浮动返回按钮（.vshell-detail-back）退役——
+       移动端不显示返回按钮；桌面端升级为**全页面路由导航**，即导航栏里的一对
+       左右箭头（components/navbar.js 的 ← / →，历史栈见 core/router.js）。
+       「返回时恢复原页滚动」语义随之搬到那两颗按钮上。 */
     buildActions();
 
     /** v0.6.12 静态操作行（不挂载——由 loadMember 挂到主区底部，
@@ -103,6 +97,9 @@
         V.utils.el('span', { className: 'codicon codicon-sync' }),
         V.utils.el('span', { className: 'vshell-btn-text' }, '重新识别'),
       ]));
+      /* ★ v0.6.195 用户需求：详情页底部的「抖音刷」按钮已移除（入口改由导航栏的
+         详情↔抖音刷切换按钮提供，见 components/navbar.js 的 toFeed 按钮）。
+         端点函数 openFeedView 随之删除（全仓只有那个按钮引用它）。 */
     }
 
     /** v0.6.12 待看/收藏点击（详情未就绪 → 记录意图，到达后自动执行） */
@@ -125,11 +122,76 @@
     }
 
     /** v0.6.12b：清空主区但保留静态操作行（从 main 摘下后重新挂回底部；
-     *  调用方在 clearMain 后把骨架/空态 insertBefore(actionsRow)） */
+     *  调用方在 clearMain 后把骨架/空态 insertBefore(actionsRow)）
+     *  ★ v0.6.177 修：不能再假设 actionsRow 是 main 的直接子节点——首次
+     *  renderMain 成功后操作行已被移进**播放卡片内部**，旧代码此时
+     *  `actionsRow.parentNode === main` 为 false → ak = null → 紧接着的
+     *  `main.innerHTML = ''` 把操作行连同卡片一起从 DOM 摘掉（JS 变量还留着
+     *  这个游离节点）→ 下一步 `main.insertBefore(x, actionsRow)` 必抛
+     *  「The node before which the new node is to be inserted is not a child of
+     *  this node」→ 换源后整页空白。现在：**无条件**摘下（无论在谁下面），
+     *  清空 main 后再挂回末尾。 */
     function clearMain() {
-      var ak = actionsRow.parentNode === main ? main.removeChild(actionsRow) : null;
+      var ak = (actionsRow && actionsRow.parentNode)
+        ? actionsRow.parentNode.removeChild(actionsRow) : null;
       main.innerHTML = '';
-      if (ak) main.appendChild(ak);
+      main.appendChild(ak || actionsRow);
+    }
+
+    /** 在主区里、静态操作行之前插入节点。操作行不在 main 直接子层时退回 append——
+     *  绝不让 insertBefore 抛异常（抛了就是整页空白，见 clearMain 的注释）。 */
+    function insertBeforeActions(node) {
+      if (node && actionsRow && actionsRow.parentNode === main) {
+        main.insertBefore(node, actionsRow);
+      } else {
+        main.appendChild(node);
+      }
+    }
+
+    /* v0.6.228 用户报「17c/91n 即使在数据源提示好的时候，点视频也一直在加载」：
+       详情与播放源两条请求都加**硬超时**，到点不再无限转骨架——给出「数据源当前
+       不可达」+ 重试。背景（实测）：适配器失败是「降级返回空值」而非 reject，单次
+       调用预算可达 20s（CALL_BUDGET 16s + 4s 兜底），叠加上层缓存自愈会挂更久；
+       站点数据节点不可达时用户只看到永远转圈的骨架，且没有任何原因说明。
+       12s = 略大于适配器「快失败 6s+4s」与正常路径首跳的结论时间。 */
+    var DETAIL_DEADLINE = 12000;
+    var PLAY_DEADLINE = 12000;
+
+    /** 源不可达空态（统一走 core/sourcehealth 的文案与外观，附「重试」） */
+    function unreachableNode(srcId, fallback) {
+      var retry = function () { loadMember(srcId, id); };
+      if (V.sourceHealth && V.sourceHealth.emptyState) {
+        return V.sourceHealth.emptyState(srcId, fallback, retry);
+      }
+      return V.wall.empty(fallback, 'codicon-error', V.utils.el('button', {
+        className: 'vshell-btn vshell-btn-secondary vshell-detail-retry',
+        type: 'button', onclick: retry,
+      }, '重试'));
+    }
+
+    /** 播放源/播放器异常提示条：挂在播放卡片内（找不到卡片时只留 toast）。
+     *  withRetry → 附「重试」按钮（重走 loadMember：详情命中缓存，只重取播放源）。 */
+    function showPlayNotice(text, withRetry) {
+      try { V.toast.error(text); } catch (e) { /* noop */ }
+      var card = main.querySelector('.vshell-detail-player-card');
+      if (!card) return;
+      var old = card.querySelector('.vshell-detail-playnotice');
+      if (old && old.parentNode) old.parentNode.removeChild(old);
+      var box = V.utils.el('div', { className: 'vshell-detail-playnotice' }, [
+        V.utils.el('span', { className: 'codicon codicon-warning' }),
+        V.utils.el('span', { className: 'vshell-detail-playnotice-text' }, text),
+      ]);
+      if (withRetry) {
+        box.appendChild(V.utils.el('button', {
+          className: 'vshell-btn vshell-btn-secondary vshell-detail-playnotice-retry',
+          type: 'button',
+          onclick: function () {
+            if (box.parentNode) box.parentNode.removeChild(box);
+            loadMember(src, id);
+          },
+        }, '重试'));
+      }
+      card.appendChild(box);
     }
 
     // v0.6.23：详情加载中占位统一读**每源视频 id 表**（V.videoTable）——
@@ -167,34 +229,9 @@
       return s;
     }
 
-    /** v0.6.19：详情加载后把最新播放/弹幕数回写各墙缓存分片——卡片=列表
-     *  快照（source-feed 缓存，可能陈旧）、详情=实时请求，接口本身同源
-     *  （实测同时请求差 ≤2）；回写后下次墙渲染显示新值，缩小时间差 */
-    function refreshCachedStat(srcId, id, stat) {
-      if (!stat || stat.view == null || !srcId || srcId === 'local') return;
-      for (var i = 0; i < localStorage.length; i++) {
-        var k = localStorage.key(i);
-        if (k.indexOf('vshell.wall.') !== 0) continue;
-        // 分片键后缀 = 源（如 vshell.wall.home.acfun 结尾 '.acfun'——6 字符）
-        if (k.length < ('.' + srcId).length
-          || k.indexOf('.' + srcId) !== k.length - ('.' + srcId).length) continue;
-        var key = k.slice('vshell.'.length);
-        var raw = null;
-        try { raw = V.store.get(key); } catch (e) { continue; }
-        if (!raw || !raw.items) continue;
-        var changed = false;
-        for (var j = 0; j < raw.items.length; j++) {
-          var it = raw.items[j];
-          if (it && String(it.id) === String(id)) {
-            if (!it.stat) it.stat = {};
-            it.stat.view = stat.view;
-            it.stat.danmaku = stat.danmaku;
-            changed = true;
-          }
-        }
-        if (changed) V.store.set(key, raw);
-      }
-    }
+    /* v0.6.170 用户拍板：不再关心播放量 —— 原 refreshCachedStat（v0.6.19
+     * 「详情加载后把最新播放/弹幕数回写各墙缓存分片」）整段退役：
+     * 播放量既不显示也不再回写，避免为了一个不展示的数字反复读写所有墙分片。 */
 
     /** v0.6.14：同构骨架——主区骨架与真实 renderMain 布局一致：
      *  标题行（条+禁用复制钮）→ 信息条（播放量行）→
@@ -227,15 +264,11 @@
           }
         }
       }
-      // v0.6.18：信息条先显示卡片播放量/弹幕/日期（无快照值 → 骨架条）
-      // v0.6.26：快照 view 为 0 也算有数据（显示「0 播放」），仅 null/undefined 才骨架
+      // v0.6.18：信息条先显示卡片弹幕/日期（无快照值 → 骨架条）
+      // v0.6.170：播放量退役（快照里的 view 不再参与判断与渲染）
       var statsBody;
-      if (snap && (snap.view != null || snap.danmaku || snap.pubdate)) {
+      if (snap && (snap.danmaku || snap.pubdate)) {
         statsBody = [
-          snap.view != null
-            ? V.utils.el('span', { className: 'vshell-detail-stats-item' },
-                V.utils.fmtCount(snap.view) + ' 播放')
-            : null,
           snap.danmaku
             ? V.utils.el('span', { className: 'vshell-detail-stats-item' },
                 V.utils.fmtCount(snap.danmaku) + ' 弹幕')
@@ -355,10 +388,19 @@
     function loadMember(mSrc, mId) {
       src = mSrc; id = mId;
       isLocal = mSrc === 'local';
+      // v0.6.196：本地分支期望**裸 id**（历史路由 #/video/local:<裸id> 在 mount 处剥过
+      // 前缀），而聚合组成员 m.id 是完整形态（local:<标题>:<ts>）——旧实现
+      // `find('local:' + mId)` 会查成 local:local:… → 恒 null → 组详情里点「本地」源
+      // pill 永远显示「本地视频不存在或已删除」（本地文件其实完好）。统一剥一次前缀。
+      var localBare = String(mId == null ? '' : mId).replace(/^local:/, '');
       adapter = isLocal ? null
         : (mSrc ? V.siteAdapters.adapterFor(mSrc) : V.siteAdapters.current());
       detailSrc = isLocal ? 'local'
         : (mSrc || (V.multisource ? V.multisource.primary() : 'acfun'));
+      /* v0.6.163：把「当前详情真正的源 + id」登记到全局——顶栏的
+         「详情 ↔ 抖音刷」切换按钮读它（组卡经 orderMembers 解析出的真实
+         成员源只有这里知道；路由参数在组路由下是 grp:xxx）。 */
+      V.detailCtx = { src: detailSrc, id: id };
       if (curCleanup) { try { curCleanup(); } catch (e) { /* noop */ } curCleanup = null; }
       // 两栏容器（首次创建，成员切换复用）
       if (!layout) {
@@ -380,38 +422,53 @@
       // v0.6.15：有卡片快照时，标题/封面先用卡片值（真实文本/封面图）占位
       // v0.6.27：快照存 mount 级 curSnap——详情缺失字段回退预览值
       var snap = curSnap = tableSnap(mSrc, mId);
-      main.insertBefore(skeletonMain(snap, mSrc, mId), actionsRow);
+      insertBeforeActions(skeletonMain(snap, mSrc, mId));
       main.appendChild(skeletonDesc());      // 简介骨架：操作行之后（真实顺序一致）
       side.appendChild(skeletonSide());
       // 源未启用：直接空态，不发起网络请求（避免网络失败提示掩盖未启用提示）
       var disMsg2 = srcDisabledMsg();
       if (disMsg2) {
         clearMain();
-        main.insertBefore(V.wall.empty(disMsg2, 'codicon-error'), actionsRow);
+        insertBeforeActions(V.wall.empty(disMsg2, 'codicon-error'));
         return;
       }
       if (!adapter && !isLocal) {
         clearMain();
-        main.insertBefore(V.wall.empty(srcDisabledMsg() || '数据源不可用', 'codicon-error'), actionsRow);
+        insertBeforeActions(V.wall.empty(srcDisabledMsg() || '数据源不可用', 'codicon-error'));
         return;
       }
       // v0.5.6 第十二轮需求 2：本地视频数据源——不查网站接口，
       // 由 localVideos 快照构造 detail + 直链播放源（objectURL）
       if (isLocal && V.localVideos) {
-        var lv = V.localVideos.find('local:' + mId);
+        var lv = V.localVideos.find('local:' + localBare);
         if (!lv) {
           clearMain();
-          main.insertBefore(V.wall.empty('本地视频不存在或已删除', 'codicon-error'), actionsRow);
+          insertBeforeActions(V.wall.empty('本地视频不存在或已删除', 'codicon-error'));
         } else {
           var ldetail = {
-            id: 'local:' + mId, bvid: 'local:' + mId, cid: 0,
+            id: 'local:' + localBare, bvid: 'local:' + localBare, cid: 0,
             title: lv.title || '', pic: lv.cover || '',
-            stat: { view: lv.stat ? lv.stat.view : 0, danmaku: 0 },
+            stat: { danmaku: 0 },
             pubdate: lv.pubdate || 0, duration: lv.duration || 0,
             tname: '本地视频', local: true,
           };
           clearMain();
-          renderMain(ldetail);
+          // v0.6.130 修复（本地视频详情页永远没有播放源的真因）：renderMain 里
+          // buildTimeline()→tlRow() 会写 mount 级时间轴状态（tlEl/tlRows/tlVideo
+          // 声明在 mount 底部 ~945 行），而本分支是**同步**执行到这里的（~414 行，
+          // loadMember 在 mount 主体 ~594 行被直接调用）——var 提升使 tlRows 仍是
+          // undefined → `tlRows[key] = ...` 抛
+          // TypeError: Cannot set properties of undefined (setting 'cache')
+          // → 异常冒泡出 loadMember（被 app.js 路由层 try/catch 记成
+          // 「[vshell] page mount error」）→ 下面的 playInfo().then(setupPlayer)
+          // 永不执行 → 播放器拿不到源、详情页永远 00:00。
+          // 适配器路径在 .then 回调里跑（晚于 mount 主体）故不受影响——这里改成
+          // 同样延到微任务，与适配器路径同形（微任务按入队顺序先于下面的
+          // playInfo().then，player 实例已由 renderMain 创建，顺序不变）。
+          Promise.resolve().then(function () {
+            if (done) return;
+            renderMain(ldetail);
+          });
           V.localVideos.playInfo(lv).then(function (pi) {
             if (done) return;
             playInfo = pi;
@@ -424,14 +481,31 @@
         return;
       }
       // ---- 主视频区：详情独立加载 ----
+      // v0.6.228：硬超时看门狗（见 DETAIL_DEADLINE 注释）——到点仍未拿到详情
+      // （适配器失败常表现为「降级返回空值」，即不 reject、只是长时间不返回）
+      // 时不再无限转骨架，直接给「数据源当前不可达」+ 重试。
+      var detSettled = false;
+      var detTimer = setTimeout(function () {
+        if (done || detSettled) return;
+        detSettled = true;
+        clearMain();
+        side.innerHTML = '';
+        insertBeforeActions(unreachableNode(src, '详情加载超时（12 秒无响应）：数据源当前不可达'));
+      }, DETAIL_DEADLINE);
       adapter.getVideoDetail(mId).then(function (detail) {
-        if (done) return;
+        if (done) { clearTimeout(detTimer); return; }
+        detSettled = true; clearTimeout(detTimer);
         // v0.5.7：详情数据不存在（幽灵卡 id 已失效 / adapter 返回 null）→
         // 空态而非崩溃（修复 "Cannot set properties of null (setting 'sourceId')"）；
         // 源未启用时优先提示去设置启用（角色页快照卡常见）
         if (!detail || typeof detail !== 'object') {
           clearMain();
-          main.insertBefore(V.wall.empty(srcDisabledMsg() || '详情加载失败：视频不存在或已失效', 'codicon-error'), actionsRow);
+          // v0.6.228：源不可达时不再谎报「视频不存在或已失效」——按源健康状态
+          // 给出真实原因（仍然附「重试」）；源未启用时保留原「去设置启用」提示。
+          var disM = srcDisabledMsg();
+          insertBeforeActions(disM
+            ? V.wall.empty(disM, 'codicon-error')
+            : unreachableNode(src, '详情加载失败：视频不存在或已失效'));
           return;
         }
         clearMain();
@@ -442,18 +516,32 @@
         }
         renderMain(detail);
         // 播放源（可失败：未登录/风控 → toast）
+        // v0.6.228：同样加硬超时——站点节点不可达时 getPlayInfo 会长时间不返回，
+        // 播放器停在「永远转圈」且没有任何说明；到点改为卡片内提示 + 重试。
+        var piSettled = false;
+        var playTimer = setTimeout(function () {
+          if (done || piSettled) return;
+          piSettled = true;
+          var why = (V.sourceHealth && V.sourceHealth.downText)
+            ? V.sourceHealth.downText(src, '数据源可能不可达')
+            : '数据源可能不可达';
+          showPlayNotice('播放源获取超时（12 秒无响应）：' + why, true);
+        }, PLAY_DEADLINE);
         adapter.getPlayInfo(mId, detail.cid).then(function (pi) {
-          if (done) return;
+          if (done) { clearTimeout(playTimer); return; }
+          piSettled = true; clearTimeout(playTimer);
           playInfo = pi;
           setupPlayer(pi);
         }).catch(function (e) {
-          if (done) return;
-          V.toast.error('播放源获取失败：' + e.message);
+          if (done) { clearTimeout(playTimer); return; }
+          piSettled = true; clearTimeout(playTimer);
+          showPlayNotice('播放源获取失败：' + ((e && e.message) ? e.message : e), true);
         });
       }).catch(function (e) {
         if (done) return;
+        detSettled = true; clearTimeout(detTimer);
         clearMain();
-        main.insertBefore(V.wall.empty('详情加载失败：' + e.message, 'codicon-error'), actionsRow);
+        insertBeforeActions(unreachableNode(src, '详情加载失败：' + ((e && e.message) ? e.message : e)));
       });
       // ---- 相关推荐区：独立加载（失败静默清空） ----
       adapter.getRelated(mId).then(function (related) {
@@ -466,85 +554,420 @@
       });
     }
 
-    /** v0.6.1 组详情顶部源切换器：成员 chip（源名 + 标题 + 片段/完整版徽标 +
-     *  未激活源置灰）；点击 → loadMember。标题加载成功后 updateChip 回填
-     *  v0.6.2 二期：chip 尾部片段/完整版三态按钮（点击循环 默认→完整版→片段→默认）+
-     *  组工具行（解除聚合：拆出当前源成员） */
+    /** v0.6.254/259 组详情「播放源」胶囊行（重做 v0.6.1/104/196 的「源N」胶囊行）
+     *  用户需求原话：「每个源显示其所属数据源、时长、标题前几个字，然后不要显示
+     *  "源x"；然后此行最右侧显示一个设置按钮，用于设置当前组的标题和封面」，
+     *  随后澄清：「大体应该还是原来那种一排显示多个数据源的形式，只是数据源胶囊
+     *  的样式要变」→ **一排横向胶囊**（不是竖排列表）：
+     *  - 胶囊内容 = 数据源名 + 时长 + 标题（CSS ellipsis 截前几字）+ 片段/完整版开关；
+     *  - 本地副本胶囊紧随其下载来源（dlSrc）那颗之后，绿边 + 文件图标；
+     *  - 同行最右侧 = 「解除聚合」+「设置」（tools margin-left:auto）；
+     *  - 元数据（标题/时长/封面）先查 V.videoTable，缺的按波次向适配器补拉
+     *    （META_WAVE=3 / GAP=250ms / 超时 8s），拿到就地填胶囊，不重建 DOM。 */
+    var memMeta = {};        // 'src:id' → {title, duration, pic}
+    var metaTried = {};      // 'src:id' → 1（已成功补到标题 → 不再重复请求）
+    var metaFail = {};       // 'src:id' → 失败次数（≥2 放弃，避免每次渲染都重试）
+    var srcRowRecs = {};     // 'src:id' → { row, durEl, titleEl, m, pic }
+    var needMeta = [];       // 缺元数据的成员（pumpMeta 按波次消费）
+    var memWaveTimer = null;
+    var curSrcBar = null;    // 当前「播放源」块（重渲染前先摘 → 幂等）
+    var META_WAVE = 3, META_GAP = 250, META_TIMEOUT = 8000;
+
+    function memKey(src, id) { return String(src) + ':' + String(id); }
+    function metaStore(src, id, o) {
+      if (!src || id === undefined || id === null) return null;
+      var k = memKey(src, id);
+      var cur = memMeta[k] || (memMeta[k] = { title: '', duration: 0, pic: '' });
+      if (o) {
+        if (o.title) cur.title = o.title;
+        if (o.duration) cur.duration = o.duration;
+        if (o.pic) cur.pic = o.pic;
+      }
+      return cur;
+    }
+    /** 成员元数据：内存缓存 → V.videoTable（每源视频表快照）→ null */
+    function metaOf(m) {
+      if (!m) return null;
+      var k = memKey(m.src, m.id), cur = memMeta[k] || null;
+      if (cur && (cur.title || cur.duration)) return cur;
+      var t = null;
+      try { t = (V.videoTable && V.videoTable.get) ? V.videoTable.get(m.src, String(m.id)) : null; } catch (e) { t = null; }
+      if (t && (t.title || t.name || t.duration || t.pic || t.cover)) {
+        return metaStore(m.src, m.id, {
+          title: t.title || t.name || '', duration: t.duration || 0, pic: t.pic || t.cover || '',
+        });
+      }
+      return cur;
+    }
+    function srcDispName(src) {
+      try {
+        var ad = V.siteAdapters.adapterFor(src);
+        if (ad && ad.meta && ad.meta.name) return ad.meta.name;
+      } catch (e) { /* noop */ }
+      return src;
+    }
+    /** 元数据写进行内文本（就地更新，不重建行）
+     *  v0.6.260 用户要求：胶囊**不再显示标题** → 标题只写进 `row.title` 悬浮提示 */
+    function fillRow(rec) {
+      if (!rec || !rec.row || !rec.row.isConnected) return;
+      var meta = metaOf(rec.m) || {};
+      rec.durEl.textContent = meta.duration ? V.utils.fmtTime(meta.duration) : '--:--';
+      rec.pic = meta.pic || '';
+      rec.row.title = srcDispName(rec.m.src)
+        + (meta.duration ? ' · ' + V.utils.fmtTime(meta.duration) : '')
+        + ' · ' + (meta.title || (rec.m.src + ':' + rec.m.id));
+    }
+    function refreshRow(src, id) {
+      var rec = srcRowRecs[memKey(src, id)];
+      if (rec) fillRow(rec);
+    }
+    /** v0.6.257 ★必需：行是在**挂进文档之前**建好的，那时 fillRow 会被 isConnected
+     *  守卫挡掉；补拉回来的元数据只 refresh 了自己那一行，于是"重建过一轮"的行会
+     *  永远停在「标题获取中…」（实测 5/6 行）。接上 DOM 后再整体刷一遍。 */
+    function refillAll() {
+      Object.keys(srcRowRecs).forEach(function (k) { fillRow(srcRowRecs[k]); });
+    }
+    /** 按波次补拉成员详情（标题/时长/封面）——拿到就地填行 */
+    function pumpMeta() {
+      if (done || memWaveTimer || !needMeta.length) return;
+      var wave = needMeta.splice(0, META_WAVE);
+      var left = 0;
+      wave.forEach(function (m) {
+        var ad = null;
+        try { ad = V.siteAdapters.adapterFor(m.src); } catch (e) { ad = null; }
+        if (!ad || !ad.getVideoDetail) return;
+        var p = null;
+        try { p = ad.getVideoDetail(String(m.id)); } catch (e) { p = null; }
+        if (!p || typeof p.then !== 'function') return;
+        left++;
+        var to = new Promise(function (_, rej) { setTimeout(function () { rej(new Error('meta timeout')); }, META_TIMEOUT); });
+        Promise.race([p, to]).then(function (d) {
+          if (d) metaStore(m.src, m.id, { title: d.title || d.name || '', duration: d.duration || 0, pic: d.pic || d.cover || '' });
+        }).catch(function () { /* 拉不到：保留占位 */ }).then(function () {
+          // ★记账：只在**真拿到东西**（标题/时长/封面任一）时才算"试过"；失败/空结果只累计
+          // 失败次数（上限 2），这样"胶囊被重建过一轮"时还能重试（v0.6.236 同款教训）
+          var got = memMeta[memKey(m.src, m.id)];
+          if (got && (got.title || got.duration || got.pic)) { metaTried[memKey(m.src, m.id)] = 1; delete metaFail[memKey(m.src, m.id)]; }
+          else { metaFail[memKey(m.src, m.id)] = (metaFail[memKey(m.src, m.id)] || 0) + 1; }
+          left--;
+          refreshRow(m.src, m.id);
+          if (left <= 0 && !done) {
+            memWaveTimer = setTimeout(function () { memWaveTimer = null; pumpMeta(); }, META_GAP);
+          }
+        });
+      });
+      if (left === 0) memWaveTimer = setTimeout(function () { memWaveTimer = null; pumpMeta(); }, META_GAP);
+    }
+
     function renderGroupBar(grpObj) {
-      var bar = V.utils.el('div', { className: 'vshell-group-bar' });
+      if (curSrcBar && curSrcBar.parentNode) curSrcBar.remove();
+      srcRowRecs = {};
+      needMeta = [];
       var ordered = V.aggregations.orderMembers(grpObj.id);
       // v0.6.52：未激活源成员「仅隐藏」（数据保留，重新启用即恢复）——
-      // 成员条不渲染未激活源 chip
+      // 不渲染未激活源
       var activeList = (V.multisource && V.multisource.activeSources) ? V.multisource.activeSources() : [];
       var chips = [];
+      var srcsBox = V.utils.el('div', { className: 'vshell-detail-srcbar' });
+      var listBox = V.utils.el('div', { className: 'vshell-srcbar-list' });
+      curSrcBar = srcsBox;
+      function isLocalMember(m) { return m.src === 'local' || /^local:/.test(m.id || ''); }
+      var online = [];
+      var locals = [];
       ordered.forEach(function (m) {
-        if (m.src !== 'local' && activeList.indexOf(m.src) < 0) return;
-        var nm = m.src;
-        try {
-          var ad2 = V.siteAdapters.adapterFor(m.src);
-          if (ad2 && ad2.meta && ad2.meta.name) nm = ad2.meta.name;
-        } catch (e) { /* noop */ }
-        var inactive = m.src !== 'local'
-          && (!V.multisource || V.multisource.activeSources().indexOf(m.src) < 0);
-        var titleEl = V.utils.el('span', { className: 'vshell-group-chip-title' },
-          m.src + ':' + m.id);
-        var chipObj = { m: m, titleEl: titleEl };
-        var chip = V.utils.el('button', {
-          className: 'vshell-group-chip' + (inactive ? ' is-inactive' : ''),
-          type: 'button',
-          title: (inactive ? '数据源未启用：' : '') + m.src + ':' + m.id,
-        }, [
-          V.utils.el('span', { className: 'vshell-group-chip-src' }, nm),
-          titleEl,
-        ]);
-        // 片段/完整版三态按钮（v0.6.2；播放排序：完整版优先）
-        var partBtn = V.utils.el('button', {
-          className: 'vshell-group-chip-partbtn',
-          type: 'button',
-          title: '标记片段/完整版（点击循环：默认→完整版→片段）',
-        }, [V.utils.el('span', { className: 'codicon codicon-circle-outline' })]);
-        partBtn.addEventListener('click', function (e) {
-          e.stopPropagation();
-          var next = V.aggUi.markPart(grpObj.id, m.src, m.id);
-          refreshChipPart(chipObj, next);
-        });
-        chipObj.partBtn = partBtn;
-        chip.appendChild(partBtn);
-        refreshChipPart(chipObj, m.part || 0);
-        chip.addEventListener('click', function () {
-          loadMember(m.src, m.id);
-        });
-        chips.push(chipObj);
-        chipObj.chip = chip;
-        bar.appendChild(chip);
+        if (!m) return;
+        if (isLocalMember(m)) { locals.push(m); return; }
+        if (activeList.indexOf(m.src) < 0) return;   // 未激活源：隐藏
+        online.push(m);
       });
-      // v0.6.3：成员条插到 page **顶部**（contentBox 之前）——此前 appendChild
-      // 使其落到详情内容之后（页面底部 ~2000px），用户看不到换源按钮
-      page.insertBefore(bar, contentBox);
+      /** 本地成员的列号（1-based）：dlSrc → 标题匹配 → 组 coverSrc → 第一列
+       *  （标题匹配是给「加 dlSrc 之前就下载好的」旧条目兜底：本地标题来自下载
+       *   任务的标题 = 原站标题，与对应在线成员的表快照标题一致） */
+      function normTitle(s) {
+        return String(s || '').toLowerCase()
+          .replace(/[\s\-_.,:;!?()[\]{}'"“”‘’·|/\\]+/g, '');
+      }
+      function localCol(m) {
+        var it = null;
+        try { if (V.localVideos && V.localVideos.find) it = V.localVideos.find(m.id); } catch (e) { it = null; }
+        var want = (it && it.dlSrc) || '';
+        if (!want && online.length === 1) want = online[0].src;
+        var idx = -1;
+        if (want) online.forEach(function (om, i) { if (idx < 0 && om.src === want) idx = i; });
+        if (idx < 0 && it && it.title) {
+          var mine = normTitle(it.title).slice(0, 24);
+          if (mine) {
+            online.forEach(function (om, i) {
+              if (idx >= 0) return;
+              var c = (V.videoTable && V.videoTable.get) ? V.videoTable.get(om.src, om.id) : null;
+              var t = normTitle(c && (c.title || c.name));
+              if (!t) return;
+              var a = t.slice(0, 24);
+              if (a === mine || t.indexOf(mine) >= 0 || mine.indexOf(a) >= 0) idx = i;
+            });
+          }
+        }
+        if (idx < 0 && grpObj.coverSrc) {
+          online.forEach(function (om, i) { if (idx < 0 && om.src === grpObj.coverSrc) idx = i; });
+        }
+        return idx < 0 ? 1 : idx + 1;
+      }
+      /** 造一个成员行：数据源名 + 时长 + 标题（CSS 截断）+ 片段/完整版开关
+       *  （opts.local → 本地副本：绿边 + 文件图标 + 「本地」标） */
+      function memberRow(m, opts) {
+        opts = opts || {};
+        var rec = { m: m };
+        var row = V.utils.el('div', {
+          className: 'vshell-srcrow' + (opts.local ? ' is-local' : ''),
+          role: 'button',
+          tabindex: '0',
+          title: m.src + ':' + m.id + (opts.local ? '（本地副本）' : ''),
+        });
+        if (opts.local) row.appendChild(V.utils.el('span', { className: 'codicon codicon-file-media vshell-srcrow-icon' }));
+        row.appendChild(V.utils.el('span', { className: 'vshell-srcrow-src' }, srcDispName(m.src)));
+        rec.durEl = V.utils.el('span', { className: 'vshell-srcrow-dur' }, '--:--');
+        row.appendChild(rec.durEl);
+        /* ★v0.6.260 用户要求（原话）：「现在的源胶囊既不要显示标题、也不要显示
+           最右端的调整"片段""完整"的标识按钮」→ 胶囊只剩 [数据源名][时长]：
+           - 标题改为只写 `row.title` 悬浮提示（fillRow），不占胶囊宽度；
+           - 片段/完整版开关整颗撤掉（`.vshell-srcrow-partbtn` 不再创建）——
+             片段状态只影响播放排序，需要改时走组管理入口，不在胶囊行上挤按钮；
+           - 于是单颗胶囊回到 ~100px，6 个源也能排在**同一排**。 */
+        // v0.6.259：本地副本不再加「本地」文字标——胶囊里的数据源名本身就是「本地」，
+        // 再加一个标会把胶囊撑长（绿边 + 文件图标已足够区分）
+        function go() { loadMember(m.src, m.id); }
+        row.addEventListener('click', go);
+        row.addEventListener('keydown', function (e) {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); }
+        });
+        rec.row = row;
+        rec.chip = row;      // updateChip / refreshChipPart 沿用 chip 键
+        srcRowRecs[memKey(m.src, m.id)] = rec;
+        chips.push(rec);
+        fillRow(rec);
+        // v0.6.254：判定「缺元数据」只看**胶囊上真正要用的字段**（时长 + 悬浮提示的标题）
+        // ★不能写成 `if (!metaOf(m))`：视频表里常有 pic 而无 title → metaOf 返回对象
+        // → 永不入队 → 全卡在「--:--」（实测）。已发起过的不再重复排。
+        var mm0 = metaOf(m), mk0 = memKey(m.src, m.id);
+        if ((!mm0 || !mm0.duration || !mm0.title) && !metaTried[mk0] && (metaFail[mk0] || 0) < 2) {
+          needMeta.push({ src: m.src, id: m.id });
+        }
+        return row;
+      }
+      // 一排横向胶囊：在线源依次排列；其本地副本紧随该在线源那颗之后（v0.6.196 的
+      // dlSrc 归列语义保留，只是不再另起一排/另起一行）
+      var byCol = {};
+      locals.forEach(function (m) {
+        var c = Math.min(localCol(m), Math.max(1, online.length || 1));
+        (byCol[c] = byCol[c] || []).push(m);
+      });
+      online.forEach(function (m, i) {
+        listBox.appendChild(memberRow(m, {}));
+        (byCol[i + 1] || []).forEach(function (lm) { listBox.appendChild(memberRow(lm, { local: true })); });
+      });
+      if (!online.length) {
+        locals.forEach(function (lm) { listBox.appendChild(memberRow(lm, { local: true })); });
+      }
+      // 冷启动竞态：本地库（IndexedDB）可能尚未 load 完 → dlSrc 查不到 → 先按兜底
+      // 归列；init 完成后整块重排一次（renderGroupBar 幂等：先摘旧块）
+      if (locals.length && V.localVideos && V.localVideos.init && !localColsResolved()) {
+        Promise.resolve().then(function () { return V.localVideos.init(); }).then(function () {
+          if (done) return;
+          renderGroupBar(grpObj);
+        }).catch(function () { /* noop */ });
+      }
+      function localColsResolved() {
+        var ok = false;
+        try {
+          ok = !!(V.localVideos.find && V.localVideos.find(locals[0].id));
+        } catch (e) { ok = false; }
+        return ok;
+      }
+      /* ---- 同行最右侧：左「解除聚合」右「设置」 ---- */
+      var tools = V.utils.el('div', { className: 'vshell-srcbar-tools' });
       // v0.6.2 解除聚合：拆出当前播放成员（组>1 时显示；src/id 为闭包当前成员）
       // v0.6.52：按**可见成员**（激活源）计数——未激活源成员已隐藏
       if (chips.length > 1) {
-        var tools = V.utils.el('div', { className: 'vshell-group-tools' }, [
+        tools.appendChild(V.utils.el('button', {
+          className: 'vshell-detail-actions-unmerge',
+          type: 'button',
+          title: '从聚合组中拆出当前播放的视频',
+          onclick: function () {
+            if (!V.aggUi) return;
+            var curSrc = src, curId = id;      // ★闭包里的"当前播放成员"（换源后会被 loadMember 改写）
+            var preOrd = [];
+            try { preOrd = V.aggregations.orderMembers(grpObj.id) || []; } catch (e) { preOrd = []; }
+            var n = V.aggUi.unmerge(grpObj.id, src, id);
+            if (n < 0) return;
+            V.toast.ok(n <= 1 ? '组只剩 1 个成员，已解除聚合' : '已从组中拆出该视频');
+            /* ★v0.6.261 用户要求（原话）：「我希望点击解除聚合后，不要退出当前页，而是切换
+               一个源继续播放」。旧实现是 `V.router.nav(location.hash)`（整页重渲染 = 观感上
+               被踢出当前播放）。现在分两种收场：
+                 · 组还在（≥2 成员）→ 就地换源继续播：重画胶囊行（去掉刚拆出那颗）+ loadMember
+                   切到**原列表里它的下一位**（到底回绕第一个）→ hash 不变、不重渲染整页；
+                 · 组被拆散（≤1 成员，grp:xxx 路由已失效）→ 回这条视频自己的详情页
+                   （#/video/<源>:<id>），仍在同一个视频上。 */
+            var rest = [];
+            try {
+              var act = (V.multisource && V.multisource.activeSources) ? V.multisource.activeSources() : [];
+              (V.aggregations.orderMembers(grpObj.id) || []).forEach(function (m) {
+                if (!m || m.src === 'local' || /^local:/.test(m.id || '')) return;   // 本地副本不参与换源
+                if (act.indexOf(m.src) < 0) return;                                   // 未启用源不可播
+                rest.push(m);
+              });
+            } catch (e) { rest = []; }
+            if (rest.length) {
+              var pick = rest[0];
+              if (rest.length > 1 && preOrd.length) {
+                var at = -1;
+                preOrd.forEach(function (m, i) {
+                  if (m && m.src === curSrc && String(m.id) === String(curId)) at = i;
+                });
+                if (at >= 0) {
+                  for (var k = 1; k <= preOrd.length && pick === rest[0]; k++) {
+                    var cand = preOrd[(at + k) % preOrd.length];
+                    if (!cand) continue;
+                    rest.forEach(function (r) {
+                      if (pick === rest[0] && r.src === cand.src && String(r.id) === String(cand.id)) pick = r;
+                    });
+                  }
+                }
+              }
+              renderGroupBar(grpObj);          // 幂等：先摘旧块再重建 → 拆出的那颗胶囊消失
+              loadMember(pick.src, pick.id);   // 就地换源（src/id 闭包同步更新）
+              return;
+            }
+            V.router.nav('#/video/' + curSrc + ':' + curId);
+          },
+        }, '解除聚合'));
+      }
+      // v0.6.254 用户需求：「此行最右侧显示一个设置按钮，用于设置当前组的标题和封面」
+      tools.appendChild(V.utils.el('button', {
+        className: 'vshell-srcbar-set',
+        type: 'button',
+        title: '设置这张聚合卡片的标题与封面',
+        'aria-label': '设置聚合卡片的标题与封面',
+        onclick: function () { openGroupDlg(); },
+      }, [
+        V.utils.el('span', { className: 'codicon codicon-settings-gear' }),
+        V.utils.el('span', {}, '设置'),
+      ]));
+      // v0.6.259：整排**一起**入 DOM——胶囊行 + 行末工具同属 .vshell-srcbar-list
+      //（用户要「一排显示多个数据源」+「此行最右侧一个设置按钮」）
+      listBox.appendChild(tools);
+      srcsBox.appendChild(listBox);
+      // v0.6.254/261：整块挂在**操作行里**，靠 margin-left:auto 推到与「待看/收藏」同一行的右端
+      // ★作为操作行的子项（操作行 flex-wrap:wrap：放不下时整块折到下一行、仍靠右端）。
+      // 不能用 insertBefore 挂到操作行后面：renderGroupBar 跑在 main.appendChild(actionsRow)
+      // （约 415 行）之前，那时 parentNode 还是 null → 插入被静默跳过（实测 srcbar 根本不进
+      // DOM）；且操作行在 renderDetail 里会被 removeChild + 重新 append（约 1006 行），挂在外
+      // 面的兄弟节点会被落下。放进行内 → 跟着操作行一起搬，始终停在那一行的右端。
+      actionsRow.appendChild(srcsBox);
+      // v0.6.257：挂进文档后再整体刷一遍（建胶囊时还没接上 DOM → 初次 fillRow 被守卫跳过）
+      setTimeout(function () { if (!done) refillAll(); }, 0);
+      setTimeout(function () { if (!done) refillAll(); }, 700);
+
+      /** 聚合卡片设置弹窗（标题 + 封面；写 core/aggregations 的 setTitleCover） */
+      function openGroupDlg() {
+        var g = (V.aggregations && V.aggregations.getGroup(grpObj.id)) || grpObj;
+        if (!g || !g.members) return;
+        var overlay = V.utils.el('div', { className: 'vshell-modal-backdrop vshell-picker-backdrop' });
+        var box = V.utils.el('div', { className: 'vshell-modal vshell-grpmeta-box' });
+        box.appendChild(V.utils.el('div', { className: 'vshell-modal-title-row' }, [
+          V.utils.el('div', { className: 'vshell-modal-title' }, '聚合卡片'),
+        ]));
+        box.appendChild(V.utils.el('div', { className: 'vshell-modal-sub' },
+          '设置这张卡片在视频墙上的标题与封面（组内 ' + g.members.length + ' 个视频）'));
+        // 标题
+        var inp = V.utils.el('input', {
+          className: 'vshell-grpmeta-input', type: 'text', maxlength: '120',
+          placeholder: '留空 = 保持当前标题',
+        });
+        try { inp.value = g.title || ''; } catch (e) { /* noop */ }
+        box.appendChild(V.utils.el('div', { className: 'vshell-grpmeta-field' }, [
+          V.utils.el('span', { className: 'vshell-grpmeta-label' }, '标题'), inp,
+        ]));
+        // 封面：从组内成员的封面里选一张
+        var pick = { cover: g.cover || '', coverSrc: g.coverSrc || '', changed: false };
+        var gridEl = V.utils.el('div', { className: 'vshell-grpmeta-covers' });
+        var cells = [];
+        function syncCells() {
+          cells.forEach(function (c) {
+            c.el.classList.toggle('is-picked', c.cover === pick.cover && c.src === pick.coverSrc);
+          });
+        }
+        g.members.forEach(function (m) {
+          var meta = metaOf(m) || {};
+          var url = '';
+          if (meta.pic) {
+            try { url = V.aggregations.picUrlOf(m.src, { pic: meta.pic }) || ''; } catch (e) { url = ''; }
+          }
+          var cell = V.utils.el('button', {
+            className: 'vshell-grpmeta-cover', type: 'button',
+            title: srcDispName(m.src) + '：' + (meta.title || m.id),
+          });
+          if (url) cell.appendChild(V.utils.el('img', { src: url, alt: '', loading: 'lazy' }));
+          else cell.appendChild(V.utils.el('span', { className: 'codicon codicon-file-media' }));
+          cell.addEventListener('click', function () {
+            pick.cover = meta.pic || '';
+            pick.coverSrc = m.src;
+            pick.changed = true;
+            syncCells();
+          });
+          cells.push({ el: cell, cover: meta.pic || '', src: m.src });
+          gridEl.appendChild(cell);
+        });
+        box.appendChild(V.utils.el('div', { className: 'vshell-grpmeta-field' }, [
+          V.utils.el('span', { className: 'vshell-grpmeta-label' }, '封面'), gridEl,
+        ]));
+        function close() {
+          overlay.remove();
+          document.removeEventListener('keydown', esc);
+        }
+        function esc(e) { if (e.key === 'Escape') close(); }
+        box.appendChild(V.utils.el('div', { className: 'vshell-grpmeta-foot' }, [
           V.utils.el('button', {
-            className: 'vshell-btn vshell-btn-secondary',
-            type: 'button',
+            className: 'vshell-btn vshell-btn-primary', type: 'button',
             onclick: function () {
-              if (!V.aggUi) return;
-              var n = V.aggUi.unmerge(grpObj.id, src, id);
-              if (n < 0) return;
-              V.toast.ok(n <= 1 ? '组只剩 1 个成员，已解除聚合' : '已从组中拆出该视频');
-              V.router.nav(location.hash);   // 重渲染组详情（重新选默认成员）
+              var t = String(inp.value || '').trim();
+              // ★只在**真的改了**时才传值：传 undefined 才不会写覆写标记——
+              // 否则「打开就保存」会把组卡永久钉在当前标题/封面上，破坏 v0.6.58 的
+              // 「组卡显示触发成员」默认行为（组成员变了卡片却不跟着变）
+              var titleArg = (t && t !== g.title) ? t : undefined;
+              var coverArg = pick.changed ? pick.cover : undefined;
+              var srcArg = pick.changed ? pick.coverSrc : undefined;
+              if (titleArg === undefined && coverArg === undefined) {
+                close();
+                V.toast.ok('没有改动');
+                return;
+              }
+              V.aggregations.setTitleCover(grpObj.id, titleArg, coverArg, srcArg);
+              if (titleArg !== undefined) grpObj.title = titleArg;
+              if (coverArg !== undefined) { grpObj.cover = coverArg; grpObj.coverSrc = srcArg; }
+              close();
+              V.toast.ok('已更新聚合卡片的标题/封面');
             },
-          }, '解除聚合'),
-        ]);
-        page.insertBefore(tools, contentBox);   // v0.6.3：随成员条置顶
+          }, '保存'),
+          V.utils.el('button', {
+            className: 'vshell-btn vshell-btn-secondary', type: 'button', onclick: close,
+          }, '取消'),
+        ]));
+        overlay.appendChild(box);
+        overlay.addEventListener('mousedown', function (e) { if (e.target === overlay) close(); });
+        document.addEventListener('keydown', esc);
+        document.body.appendChild(overlay);
+        syncCells();
+        try { inp.focus(); inp.select(); } catch (e) { /* noop */ }
       }
       V.__groupChips = chips;
+      pumpMeta();
     }
-    /** 更新成员 chip 的片段/完整版徽标与三态按钮（v0.6.2） */
+    /** 更新成员 chip 的片段/完整版徽标与三态按钮（v0.6.2）
+     *  v0.6.260：胶囊上的片段开关已按用户要求撤掉 → 无 partBtn 时直接返回（只记状态） */
     function refreshChipPart(chipObj, part) {
       if (!chipObj || !chipObj.chip) return;
       chipObj.m.part = part;
+      if (!chipObj.partBtn) return;
       chipObj.chip.querySelectorAll('.vshell-group-chip-part').forEach(function (p) { p.remove(); });
       var icon = chipObj.partBtn.querySelector('.codicon');
       if (part === 1) {
@@ -559,13 +982,18 @@
         if (icon) icon.className = 'codicon codicon-circle-outline';
       }
     }
-    /** 回填当前成员 chip 标题 + 激活态（render 后调用） */
+    /** 回填当前成员行激活态 + 就地填标题（render 后调用；
+     *  v0.6.254：标题直接进元数据缓存并由 fillRow 填行，不再只写 tooltip） */
     function updateChip(mSrc, mId, title) {
+      if (title) {
+        metaStore(mSrc, mId, { title: title });
+        refreshRow(mSrc, mId);
+      }
+      refillAll();          // v0.6.257：此刻 DOM 必已接上 → 把缓存里的元数据全部落行
       if (!V.__groupChips) return;
       V.__groupChips.forEach(function (c) {
         if (c.m.src === mSrc && String(c.m.id) === String(mId)) {
           c.chip.classList.add('is-active');
-          c.titleEl.textContent = title || (mSrc + ':' + mId);
         } else {
           c.chip.classList.remove('is-active');
         }
@@ -606,6 +1034,13 @@
     function renderMain(detail) {
       // v0.6.1 聚合：组详情——收藏/待看/黑名单按**组 id**存（组级一条），
       // 标题/封面用组主成员；播放/分镜/相关仍用当前成员（闭包 id 变量）
+      // v0.6.254：先把**成员自身**的标题/时长/封面喂进「播放源」行元数据缓存——
+      // 下面的 isGroup 分支会把 detail.title/pic 换成**组的**标题/封面，之后就取不到了
+      if (isGroup) {
+        metaStore(detailSrc, id, {
+          title: detail.title || '', duration: detail.duration || 0, pic: detail.pic || '',
+        });
+      }
       if (isGroup) {
         detail.id = gid;
         detail.title = (grpObj && grpObj.title) || detail.title;
@@ -616,11 +1051,19 @@
       }
       currentTitle = detail.title || '';
       currentPic = detail.pic || '';
+      /* v0.6.187 用户需求：从「相关视频推荐」进抖音刷时，那个视频往往不在主页
+         视频流里（详见 pages/feedview.js 的相关视频链）→ 刷页用这里登记的条目
+         当第一屏。id/源/标题/封面/时长齐了，feed 就能取播放源并渲染卡片。 */
+      V.detailItem = {
+        id: id, sourceId: detailSrc,
+        title: detail.title || '', pic: detail.pic || '', duration: detail.duration || 0,
+      };
       // v0.6.12：静态操作行的当前详情 + 状态刷新 + 意图补执行
       curDetail = detail;
-      updateChip(src, id, detail.title);   // v0.6.1 组详情：回填成员 chip 标题
+      // v0.6.254：组详情下 detail.title 已是**组标题**，不能拿来喂成员行（传空）
+      updateChip(src, id, isGroup ? '' : detail.title);
       // v0.6.19：详情加载后回写最新播放/弹幕数到墙缓存（下次卡片显示新值）
-      if (!isGroup) refreshCachedStat(detail.sourceId || detailSrc, id, detail.stat);
+      // v0.6.170：播放量退役（不再显示、不再回写墙分片）
       refreshSaveBtns();
       if (pendingAction) {
         var pa = pendingAction;
@@ -629,7 +1072,8 @@
       }
       // v0.6.12b：操作行从主区底部摘下——内容按序填充后，
       // 在播放卡片正下方挂回（紧贴视频卡片，简介在其后）
-      var akMain = actionsRow.parentNode === main ? main.removeChild(actionsRow) : null;
+      // ★ v0.6.177：无条件摘下（操作行可能在播放卡片内部，不是 main 的直接子节点）
+      var akMain = actionsRow.parentNode ? actionsRow.parentNode.removeChild(actionsRow) : null;
 
       // 两栏容器已在 loadMember 建好（v0.6.11），main 直接填充
       // 1. 标题（顶部）+ 复制按钮（点击后按钮自身有小动画：图标变对勾 + 脉冲）
@@ -646,13 +1090,9 @@
       ]);
       main.appendChild(titleRow);
 
-      // 2. 信息条：播放 · 弹幕 · 日期（· 分区标签）——v0.6.17：不再显示时长
-      // v0.6.26：数据源没返回播放数 → 播放项整项隐藏（不兜底 0）
+      // 2. 信息条：弹幕 · 日期（· 分区标签）——v0.6.17 不再显示时长；
+      // v0.6.170 用户拍板：**播放量退役**（不显示也不请求）
       var stats = V.utils.el('div', { className: 'vshell-detail-stats' }, [
-        detail.stat && detail.stat.view !== undefined && detail.stat.view !== null && detail.stat.view !== ''
-          ? V.utils.el('span', { className: 'vshell-detail-stats-item' },
-              V.utils.fmtCount(detail.stat.view) + ' 播放')
-          : null,
         detail.stat && detail.stat.danmaku
           ? V.utils.el('span', { className: 'vshell-detail-stats-item' },
               V.utils.fmtCount(detail.stat.danmaku) + ' 弹幕')
@@ -766,9 +1206,36 @@
 
       // 4. 播放卡片（左栏全宽 → 主视频放大）
       var playerCard = V.utils.el('div', { className: 'vshell-detail-player-card' });
-      player = V.player.create({ watchId: id, poster: currentPic });   // v0.2.6：加载背景用封面
+      // v0.6.117 修复 B4：观看历史带归属源（旧实现只有 watchId，watched 模块
+      // 按「当前源」取桶 → 播 kkav/17c 的视频会记进 watched.acfun 桶）。
+      // v0.6.132：local 已升格一等源 → 一并按源记（watched.local 独立分桶；
+      // app.js 启动时把升级前误记在当前源桶里的 local:* 记录搬过去）。
+      // 仅组源（grp）不传：一个组跨多源，没有单一归属。
+      var watchSrc = (detailSrc && detailSrc !== 'grp') ? detailSrc : null;
+      // v0.6.183 用户需求「抖音刷与详情页相互切换时，要自动同步进度」：从刷页交接过来的
+      // 秒数（core/playpos.js）随播放器创建带上，装载源时一次性 seek 过去
+      var startAt = V.playPos ? V.playPos.take(detailSrc, id) : 0;
+      player = V.player.create({ watchId: id, sourceId: watchSrc, poster: currentPic, startAt: startAt,
+        // v0.6.228：hls.js/dash.js 致命错误（清单/分片拉不到 = 源不可达）不再只弹
+        // 一闪而过的 toast——在播放卡片内落一条带「重试」的提示条。
+        onFatal: function (msg) {
+          var why = (V.sourceHealth && V.sourceHealth.downText)
+            ? V.sourceHealth.downText(detailSrc, '数据源可能不可达')
+            : '数据源可能不可达';
+          showPlayNotice('播放失败：' + msg + '（' + why + '）', true);
+        } });   // v0.2.6：加载背景用封面
       playerCard.appendChild(player.root);
       main.appendChild(playerCard);
+      // v0.6.254：「播放源」行要显示时长，但 17c/91n 的详情响应**没有时长字段**
+      // （v0.6.242 已记录）→ 等播放器元数据就绪后回填当前成员那一行（就地填，不重建 DOM）
+      if (player && player.video) {
+        player.video.addEventListener('loadedmetadata', function () {
+          var d = player && player.video ? player.video.duration : 0;
+          if (!d || !isFinite(d)) return;
+          metaStore(detailSrc, id, { duration: Math.round(d) });
+          refreshRow(detailSrc, id);
+        });
+      }
 
       // v0.6.84 时间轴：播放卡底部（操作行之后、简介之前）三行区间——
       // 已缓存（buffered）/已分镜识别（快扫或边播覆盖）/已播（播放历史分段）
@@ -830,8 +1297,15 @@
       var relatedOk = V.blacklist ? V.blacklist.filter(related) : related;
       if (!relatedOk || !relatedOk.length) return;
       var list = V.utils.el('ul', { className: 'vshell-detail-related' });
+      // v0.6.117 修复 B7：相关推荐链接必须带**归属源**前缀——旧实现
+      // '#/video/'+id 丢源 → 非同源相关视频按主源打开（两个源 id 撞车时
+      // 打开的是另一部片）。local 的 id 本身已带 'local:' 前缀，不再叠加。
+      var relHref = function (rid) {
+        var pre = (detailSrc && detailSrc !== 'local') ? detailSrc + ':' : '';
+        return '#/video/' + encodeURIComponent(pre + rid);
+      };
       relatedOk.forEach(function (r) {
-        var rv = r.stat && r.stat.view;
+        // v0.6.170：不再取相关视频的播放量（只留归属源与角色信息）
         var thumb = V.utils.el('span', { className: 'vshell-detail-related-thumb' }, [
           r.pic
             ? V.utils.el('img', { src: r.pic, alt: '', loading: 'lazy' })
@@ -843,13 +1317,12 @@
         var info = V.utils.el('span', { className: 'vshell-detail-related-info' }, [
           V.utils.el('span', { className: 'vshell-detail-related-name' }, r.title || ''),
           V.utils.el('span', { className: 'vshell-detail-related-meta' },
-            ((r.owner && r.owner.name) || '') +
-            (rv ? ' · ' + V.utils.fmtCount(rv) + '播放' : '')),
+            ((r.owner && r.owner.name) || '')),   // v0.6.170：播放量退役
         ]);
         var li = V.utils.el('li');
         li.appendChild(V.utils.el('a', {
           className: 'vshell-detail-related-item',
-          href: '#/video/' + encodeURIComponent(r.id),
+          href: relHref(r.id),
           title: r.title || '',
         }, [thumb, info]));
         list.appendChild(li);
@@ -914,7 +1387,7 @@
               { type: 'application/vnd.apple.mpegurl' }));
           } catch (e) { /* noop */ }
         }
-        player.load(hlsUrl);
+        player.load(hlsUrl, { hls: true });   // v0.6.129：显式声明走 hls.js（blob 不再自动判定）
       } else if (pi.type === 'durl' && pi.durl && pi.durl.length) {
         player.load(pi.durl[0].url);
       } else if (pi.dash && pi.dash.video) {
@@ -1001,11 +1474,15 @@
       // v0.6.92：移除播放位置指示线（用户反馈：三行灰色短条混淆——
       // 时间轴只显示区间，不显示同步位置）
       if (!segs || !segs.length) return;
+      // v0.6.102 dur 防御：无效时长不渲染（避免 NaN% 污染）
+      if (!(isFinite(dur) && dur > 0)) dur = 1;
       segs.forEach(function (r) {
         var el = document.createElement('div');
         el.className = 'vshell-tl-seg';
         var s = Math.max(0, r.s), e = Math.min(dur, r.e);
-        if (e <= s + 0.05) return;
+        // v0.6.102 短段过滤：<1s 的瞬态段（扫描间隙/缓存边缘抖动）不显示，
+        // 只渲染有意义的区间
+        if (e - s < 1) return;
         el.style.left = ((s / dur) * 100).toFixed(2) + '%';
         // v0.6.94 最小显示宽度 = 1px（按轨道实际像素宽动态换算百分比）
         var pct = ((e - s) / dur) * 100;
@@ -1045,6 +1522,10 @@
     }
     // v0.6.98 把缓存并集中「未识别」的区间交给 scanRanges 串行扫描
     function feedCacheScan() {
+      // v0.6.103 快扫完成且已打标记（全片已识别）→ 缓存驱动识别冗余，不再启动
+      // （此前快扫 onDone 后 stopCacheScan 清了 scannedRanges，下一次
+      //   progress/timeupdate 又会把全片重新交给 scanRanges 重扫一遍）
+      if (tlScanDone && V.shots.isScanned(id)) return;
       if (cacheScanBusy || !playInfo || !V.shots.scanRanges) return;
       if (!tlCacheHist || !tlCacheHist.length) return;
       // 直链守卫：HLS（17c）无 durl/dash 直链，scanRanges 空跑会立即
@@ -1053,14 +1534,27 @@
         (playInfo.dash && playInfo.dash.video);
       if (!hasSrc) return;
       var todo = [];
+      var dur = tlDur();
       tlCacheHist.forEach(function (r) {
+        // v0.6.103 快扫（全片 8x 从 0 覆盖）已扫过的区间不做缓存识别——
+        // 缓存识别只补快扫未覆盖的区间（seek 后中段/尾部的新缓存），
+        // 避免头段反复重扫拖累中段（「只能从头跑」根因之一）
+        if (!tlScanDone && tlScanPct != null && tlScanPct > 0 &&
+          isFinite(dur) && dur > 0 && r.e <= (tlScanPct / 100) * dur + 1) {
+          return;
+        }
         var covered = false;
         for (var i = 0; i < scannedRanges.length && !covered; i++) {
           var c = scannedRanges[i];
-          if (c.s <= r.s + 0.3 && c.e >= r.e - 0.3) covered = true;
+          // v0.6.102 容差 1s：seek 钳制让区间尾可能差零点几秒未扫到，
+          // 0.3s 容差会判「未覆盖」→ 无限重扫同一区间；1s 视为已覆盖
+          if (c.s <= r.s + 1 && c.e >= r.e - 1) covered = true;
         }
         if (!covered) todo.push({ s: r.s, e: r.e });
       });
+      // v0.6.103 末段优先：seek 后的中/尾部新缓存最先建立识别
+      // （边播/快扫天然覆盖从头开始的区域，头段排最后）
+      todo.sort(function (a, b) { return b.s - a.s; });
       if (!todo.length) return;
       cacheScanBusy = true;
       if (!cacheScanWin) {
@@ -1069,8 +1563,21 @@
       }
       cacheScanStop = V.shots.scanRanges(playInfo, {
         id: id, container: cacheScanWin, ranges: todo,
+        // v0.6.103 缓存扫描产点 → 进度条节点实时刷新（此前只有时间轴识别行更新）
+        onUpdate: function () {
+          try {
+            var bar = player.root.querySelector('.vshell-player-bar');
+            if (bar) V.shots.renderNodes(bar, V.shots.get(id), tlDur());
+          } catch (e) { /* noop */ }
+        },
         onProgress: function (coveredRanges) {
-          scannedRanges = coveredRanges;
+          // v0.6.101 累计合并：本次覆盖并进会话已识别（新实例从空开始，
+          // 若直接替换会丢失之前已识别的区间，识别行只剩当前段）
+          var acc = scannedRanges.slice();
+          (coveredRanges || []).forEach(function (r) {
+            acc = V.playHistory._merge(acc, r.s, r.e);
+          });
+          scannedRanges = acc;
           renderIdentified();
         },
         onDone: function () {
@@ -1129,6 +1636,16 @@
     function buildTimeline() {
       tlScanPct = null; tlScanDone = false;
       tlCacheHist = [];
+      /* ★ v0.6.178 修（用户报「视频聚合后播放时换源会有问题，会不显示东西」）：
+         上一次渲染的清理（curCleanup，~844 行 `tlRows = null`）把行表清成了 null，
+         而 buildTimeline 重建时没有重新初始化它 → 成员换源（第二次 loadMember →
+         renderMain → buildTimeline → tlRow('cache')）时 `tlRows['cache'] = …` 抛
+         TypeError: Cannot set properties of null (setting 'cache') → 被 loadMember
+         的 catch 吞成「详情加载失败：…」空态，换源后整页只剩一行错误文字。
+         DOM 行也重建，所以旧的 track 引用必须丢弃——这里重置为空的空表。
+         （同类坑的 undefined 版见 ~427 行 v0.6.130 的注释：本地视频同步 renderMain
+         时 tlRows 还没初始化。） */
+      tlRows = {};
       var tlLastPlayedRender = -1;   // 已播段实时刷新节流（timeupdate 回调闭包）
       var tlLastCacheRender = -1;    // 缓存段实时刷新节流（同）
       // v0.6.87：三行纯色条 + 底部图例（色块+名称，常驻）——不再用行内悬停 label
@@ -1274,6 +1791,13 @@
       //    mp4 分片）通常就是当前视频的源
       if (V.sniffer && V.sniffer.list) {
         var items = V.sniffer.list();
+        // v0.6.159：先找**播放列表**（m3u8）——分片只是几秒钟的一段，
+        // 拿它当下载目标会得到一个碎片（用户反馈「下载有问题」的形态之一）；
+        // 没有播放列表时才退回「最近一个可下载媒体请求」。
+        for (var j = items.length - 1; j >= 0; j--) {
+          var pl = items[j];
+          if (pl && pl.ok && pl.url && !/^blob:/.test(pl.url) && /\.m3u8(\?|#|$)/i.test(pl.url)) return pl.url;
+        }
         for (var i = items.length - 1; i >= 0; i--) {
           var it = items[i];
           if (it && it.ok && it.url && !/^blob:/.test(it.url)) return it.url;
@@ -1281,20 +1805,50 @@
       }
       return null;
     }
+    /** v0.6.159 下载目标解析（用户反馈「kkav/17c 的下载功能有问题」的主因）：
+     *  修复前只用 sniffCurrentUrl()——**HLS 源（17c 的 m3u8、acfun 的 hls）在
+     *  hls.js + MSE 下 video.src 是 blob:** → 回退到嗅探表，而嗅探表里只有分片
+     *  （如 .../0000.ts；播放列表 m3u8 不在 sniffer 的 MEDIA_RE 里，从未被记录）
+     *  → 下载按钮实际只抓到一个几秒的碎片，kind 还被判成 media（走直链分支）。
+     *  改为**优先用适配器给出的播放源**（类型 type 与地址 url 都是权威的），
+     *  嗅探只作兜底（dash 音视频分轨、以及取不到 playInfo 的场合）。 */
+    function downloadTarget() {
+      // v0.6.165：目标解析收敛到 V.downloader.targetFromPlayInfo——抖音刷右侧
+      // 新增的「下载」动作共用同一份规则；嗅探结果只作兜底传入。
+      return V.downloader.targetFromPlayInfo(playInfo, sniffCurrentUrl());
+    }
     function startDownload() {
       var name = V.utils.sanitizeFilename(currentTitle) || 'video';
-      var url = sniffCurrentUrl();
-      if (!url) {
+      var t = downloadTarget();
+      // v0.6.159 诊断钩子：记录本次下载最终选定的目标（类型 + URL），
+      // 便于探针核对「下载按钮到底下了什么」（同 __VS_17C_DIAG__ 风格）
+      try {
+        window.__VS_DL_TARGET__ = (window.__VS_DL_TARGET__ || []).slice(-19);
+        window.__VS_DL_TARGET__.push({
+          t: Date.now(), type: playInfo && playInfo.type, url: t ? String(t.url).slice(0, 160) : null,
+          kind: t ? t.kind : null, ok: !!t,
+        });
+      } catch (e) { /* noop */ }
+      if (!t) {
         V.toast.error('未嗅探到可下载的媒体地址（当前视频可能是加密/MSE 流）');
         return;
       }
-      var kind = (V.medl && V.medl.detect) ? V.medl.detect(url) : 'media';
-      V.downloader.addMedl(url, { title: name, pic: currentPic || '', kind: kind });
+      // v0.6.192：带上来源与视频 id——直链任务现在会落盘，「重试」时用它们向适配器
+      // 重新取**新鲜**播放地址（站点直链带 1 小时签名，旧地址重放必 403）
+      V.downloader.addMedl(t.url, {
+        title: name, pic: currentPic || '', kind: t.kind,
+        srcId: (detailSrc && detailSrc !== 'grp') ? detailSrc : '', vid: id,
+      });
     }
 
     return {
       destroy: function () {
         done = true;
+        // v0.6.183：离开详情页前把当前播放秒数交接出去（切到抖音刷时接上）——
+        // 必须在 curCleanup（会销毁播放器）之前取
+        if (V.playPos && player && player.video) {
+          try { V.playPos.set(detailSrc, id, player.video.currentTime); } catch (e) { /* noop */ }
+        }
         // v0.6.1：统一走 curCleanup（含成员切换残留的 player/监听/分镜任务）
         if (curCleanup) { try { curCleanup(); } catch (e) { /* noop */ } curCleanup = null; }
         page.remove();

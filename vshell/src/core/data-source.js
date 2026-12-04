@@ -60,9 +60,12 @@
       cur = (typeof v === 'string' && v) ? v : firstNonPrivate();
       // 启动规避（**仅应用冷启动**——sessionStorage 为空时）：
       // 上次打开的是隐私源 → 自动切到第一个非隐私源并持久化。
-      // 手动切换（set()）会写 'vshell.skipPrivCheck' 会话标记——本会话内
-      // reload 不再规避（用户明确选择隐私源后切换必须生效；sessionStorage
-      // 随应用进程退出清空，下次冷启动恢复规避）
+      // 标记 'vshell.skipPrivCheck' 只由**用户显式动作**写：
+      //   - 设置页勾选隐私源（pages/settings.js「勾选隐私源 = 手动加载」）
+      // v0.6.116 修复 B2：set() 不再无条件写该标记——它同时被删除数据源
+      // 的兜底切换（pages/settings.js 删源 → set(fb)）与任何程序化切源
+      // 触发，一旦写上就永久关闭本会话的隐私规避 → 隐私源被意外激活。
+      // sessionStorage 随应用进程退出清空，下次冷启动恢复规避。
       var skip = false;
       try { skip = sessionStorage.getItem('vshell.skipPrivCheck') === '1'; } catch (e) { /* noop */ }
       if (!skip && cur && isPrivate(cur)) {
@@ -79,8 +82,9 @@
     cur = nv;
     loadedIds = {};   // 切换后重新加载
     try { V.store.set(KEY, nv); } catch (e) { /* noop */ }
-    // 手动切换标记：本会话内跳过启动规避（隐私源切换后 reload 不被改回）
-    try { sessionStorage.setItem('vshell.skipPrivCheck', '1'); } catch (e) { /* noop */ }
+    // v0.6.116 修复 B2：**不**在此写 'vshell.skipPrivCheck'——set() 也会被
+    // 程序化调用（设置页删源后的兜底 set(fb)），写上就等于永久关闭本会话
+    // 的隐私规避（隐私源被意外激活）。该标记只由「用户显式勾选隐私源」写。
     if (changed) {
       // v0.5.6：数据源切换 → 各数据模块（saved/watched/blacklist/
       // characters/searchcache）reload 到新源作用域键（app.js boot 统一挂监听）

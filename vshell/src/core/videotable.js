@@ -113,7 +113,7 @@
     }
     if (typeof detail.desc === 'string' && detail.desc.trim().length > 0) e.desc = detail.desc;
     if (detail.stat && typeof detail.stat === 'object') {
-      var vv = num(detail.stat.view); if (vv !== undefined) e.view = vv;
+      // v0.6.170 用户拍板：播放量退役（不再落盘 view）
       var dd = num(detail.stat.danmaku); if (dd !== undefined) e.danmaku = dd;
     }
     e.firstDetailAt = Date.now();

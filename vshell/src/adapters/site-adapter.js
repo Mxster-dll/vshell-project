@@ -74,7 +74,31 @@
 
   var adapters = [];
 
+  /** v0.6.116 修复 B3：同 id 二次注册 → **原位替换**。
+   *  此前只 push，而 current()/adapterFor() 取**第一个** id 匹配：
+   *  dataSource.set() 会清空 loadedIds → 适配器文件被重新注入 → 生效的
+   *  仍是旧实现（「改了适配器必须重启应用」的根源，实测踩过多次）。
+   *  原位替换（而非 push 到尾部）保持 adapters 顺序稳定，primary() 与
+   *  各处按 id 的查找语义不变。 */
   function register(adapter) {
+    if (!adapter) return;
+    // v0.6.227：健康状况采集——原位包装网络方法（resolve=成功 / reject=失败），
+    // 覆盖 acfun/bilibili/kkav 等**没有自报状态**的源；91n/17c 另有
+    // <id>.cool / <id>.okAt 自报键（core/sourcehealth.js 只读）。
+    try {
+      if (V.sourceHealth && typeof V.sourceHealth.instrument === 'function') {
+        V.sourceHealth.instrument(adapter);
+      }
+    } catch (e) { /* 健康采集失败绝不阻断注册 */ }
+    var id = adapter.meta && adapter.meta.id;
+    if (id) {
+      for (var i = 0; i < adapters.length; i++) {
+        if (adapters[i] && adapters[i].meta && adapters[i].meta.id === id) {
+          adapters[i] = adapter;
+          return;
+        }
+      }
+    }
     adapters.push(adapter);
   }
 
@@ -87,10 +111,87 @@
   //   picDecryptorFor(id) → fn | null
   var picDecryptors = {};
   function registerPicDecryptor(id, fn) {
-    if (id && typeof fn === 'function') picDecryptors[String(id)] = fn;
+    if (id && typeof fn === 'function') picDecryptors[String(id)] = picLimited(fn);
   }
   function picDecryptorFor(id) {
     return (id && picDecryptors[String(id)]) || null;
+  }
+
+  // ---- v0.6.213 封面解密并发闸（所有源统一）----
+  // 上百张卡的页面（角色页 214 卡）会对同一 CDN 同时发起 150+ 个封面请求——
+  // 实测角色页：calls 191 / **peak 163 在飞** / 45s 后仅 39 成功、145 仍在等 →
+  // CDN 与渲染层双双过载，卡片长时间（甚至一直）没有封面（用户报「大量无封面
+  // 视频」）。此处统一限流：最多 PIC_LIMIT 条在飞，其余排队；同一 URL 共享同一
+  // 个 promise（去重）；blob:/data: 是已解密结果（video-card/feed 会重复喂）→
+  // 直接短路返回，不占闸。契约不变：fn(rawUrl) → Promise<displayUrl | null>。
+  var PIC_LIMIT = 6;
+  // 单条解密的外层上限。适配器内部自带 8/12/15s 重试梯度 + 「反查 id 拉详情换新签名」
+  // 自愈（可达分钟级），而**有些封面在站点/CDN 侧本来就是坏的**（2026-09-28 实测：
+  // 91n 用 API 现拉的最新签名直连 CDN 仍 ECONNRESET 6/6，而同批另一条 200 6/6）——
+  // 这类请求会把闸位长期占死（实测角色页 36 张坏封面让整条队列几乎不流动，好封面也
+  // 排在后面出不来）。到点即让位：调用方拿到空串 → 卡片按既有逻辑走详情刷新/渐变占位/
+  // 有界重试（底层请求继续跑完，不影响 iOS/适配器自身的缓存）。
+  var PIC_DEADLINE = 12000;
+  // 硬失败（适配器在自己的时间预算内就返回空串 = 这条封面确实取不到）后的冷却：
+  // 卡片的重试阶梯 / 页面重渲染会反复来问同一条 URL，而对「站点侧已坏」的封面
+  // 每次都白占一个闸位（实测 40+ 张坏封面把好封面堵在后面）。60s 内直接秒回空串，
+  // 调用方立刻落渐变占位；冷却过后仍会再试（真抖动还能救回来）。
+  // 注意：只记**硬失败**——被 PIC_DEADLINE 掐断的不记（那可能只是慢，重试应当允许）。
+  var PIC_FAIL_TTL = 60000;
+  var picFailAt = {};
+  var PIC_FAIL_MAX = 600;
+  function picFailMark(key) {
+    picFailAt[key] = Date.now();
+    var keys = Object.keys(picFailAt);
+    if (keys.length > PIC_FAIL_MAX) {
+      keys.sort(function (a, b) { return picFailAt[a] - picFailAt[b]; })
+        .slice(0, keys.length - PIC_FAIL_MAX).forEach(function (k) { delete picFailAt[k]; });
+    }
+  }
+  var picBusy = 0;
+  var picQueue = [];
+  var picInflight = {};
+  function picDrain() {
+    while (picBusy < PIC_LIMIT && picQueue.length) (picQueue.shift())();
+  }
+  function picLimited(fn) {
+    return function (url) {
+      var key = String(url == null ? '' : url);
+      if (!key || /^blob:|^data:/i.test(key)) return Promise.resolve(key);
+      if (picInflight[key]) return picInflight[key];   // 同一 URL 只解一次
+      var failedAt = picFailAt[key];
+      if (failedAt && Date.now() - failedAt < PIC_FAIL_TTL) return Promise.resolve('');
+      var p = new Promise(function (resolve) {
+        picQueue.push(function () {
+          picBusy++;
+          var settled = false, tm = null, cut = false;
+          var finish = function (r) {
+            if (settled) return;
+            settled = true;
+            if (tm) clearTimeout(tm);
+            if (!r && !cut) picFailMark(key);   // 硬失败才记冷却
+            picBusy--; picDrain(); resolve(r);
+          };
+          tm = setTimeout(function () { cut = true; finish(''); }, PIC_DEADLINE);
+          Promise.resolve().then(function () { return fn(key); }).then(finish, function () { finish(''); });
+        });
+        picDrain();
+      });
+      picInflight[key] = p;
+      // 只做「同时在飞」去重：落定即摘表（成功重复调用会被适配器自身 picCache 秒回，
+      // 失败则必须能重新入队，否则卡片的封面重试阶梯会被永久挡住）
+      var done = function () { if (picInflight[key] === p) delete picInflight[key]; };
+      p.then(done, done);
+      return p;
+    };
+  }
+  /** 诊断：封面闸状态（探针/设置页可用） */
+  function picQueueStats() {
+    return {
+      limit: PIC_LIMIT, deadlineMs: PIC_DEADLINE, failTtlMs: PIC_FAIL_TTL,
+      busy: picBusy, queued: picQueue.length, inflight: Object.keys(picInflight).length,
+      cooling: Object.keys(picFailAt).length,
+    };
   }
 
   // ---- v0.5.9 调试：数据源请求 toast（用户需求：调试时右下角弹信息）----
@@ -181,5 +282,6 @@
     all: function () { return adapters.slice(); },
     registerPicDecryptor: registerPicDecryptor,
     picDecryptorFor: picDecryptorFor,
+    picQueueStats: picQueueStats,
   };
 })();

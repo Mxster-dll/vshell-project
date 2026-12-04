@@ -20,11 +20,13 @@
    *  opts.fetch(srcId, page) → Promise<{items, hasMore, baseUrl?}> | null
    *  opts.cacheKey（缓存分片 base，如 'wall.home'；缺省 'wall'）
    *  opts.filter(items) → items（黑名单过滤，可选）
+   *  opts.ids（源 id 列表；缺省 = multisource.activeSources()。主页传
+   *            multisource.homeSources()——本地视频不入主页，v0.6.134）
    *  opts.emptyText / opts.emptyIcon（全空时）
    *  opts.doneCb()（全部源 hasMore=false 且队列空） */
   function create(host, opts) {
     opts = opts || {};
-    var ids = V.multisource.activeSources();
+    var ids = opts.ids ? opts.ids.slice() : V.multisource.activeSources();
     var feeds = {};
     var rotate = 0;
     var rendered = [];

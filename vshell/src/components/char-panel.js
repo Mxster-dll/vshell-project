@@ -648,13 +648,14 @@
       if (panel) { panel.remove(); panel = null; }
       V.charPanel._close = null;
       // v0.5.6 第十七轮需求 1（用户修正）：退出角色管理 → 回到**角色列表**
-      // 浮窗——列表是管理的入口（a 页面 → 列表 → 管理），关闭管理后应
-      // 回到列表而不是原页面/角色页（第十六轮曾 nav 角色页，用户纠正）
-      if (V.charPicker && V.charPicker.list) {
-        setTimeout(function () {
-          try { V.charPicker.list(); } catch (e) { /* noop */ }
-        }, 0);
-      }
+      // v0.6.147 用户需求：角色列表已是独立页 #/characters（原浮窗）→ 关闭
+      // 管理后回该页；router.nav 对同 hash 会 re-emit → 页面重挂载即刷新。
+      setTimeout(function () {
+        try {
+          if (V.router && V.router.nav) V.router.nav('/characters');
+          else if (V.charPicker && V.charPicker.list) V.charPicker.list();
+        } catch (e) { /* noop */ }
+      }, 0);
     }
     V.charPanel._close = close;
   }

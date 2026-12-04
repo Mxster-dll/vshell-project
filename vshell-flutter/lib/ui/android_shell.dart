@@ -10,6 +10,19 @@
 ///     等价 WebView2 addScriptToExecuteOnDocumentCreated）
 ///   - 触摸滚动/IME 原生支持——无需 scrollbridge/windowManager/标题栏处理
 ///   - 无探针参数（--probe-* 等为 Windows 验证用）
+///
+/// v0.6.108 三项（用户 2026-09-25 反馈，均为安卓端）：
+///   ① 系统返回接管：PopScope 拦下返回事件 → 先问页面 window.__VS_BACK__
+///      （页内返回 true / 已在最外层 false）；最外层再返回 = 双击退出（第一次
+///      提示「再按一次返回键退出应用」）。此前系统侧滑/返回键直接结束应用。
+///   ② 状态栏遮挡：EMUI 给新应用默认开「应用全屏显示」，窗口铺满整屏（实测
+///      截图：状态栏半透明黑罩在应用底 #181818 上、图标压住应用 UI）→ 按
+///      MediaQuery.viewPadding 给 WebView 留出上下边距。
+///   ③ 底部纯黑：三键导航栏默认纯黑 → 两条系统栏统一染成应用底色 #181818；
+///      EdgeToEdge 显式声明，避免机型差异。
+///   ④ WebView 远程调试常开（InAppWebViewController
+///      .setWebContentsDebuggingEnabled(true)）：安卓端取证/复现全靠
+///      adb forward + CDP（release 包默认不开，无法注入探针）。
 library;
 
 import 'dart:collection';
@@ -17,7 +30,8 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show rootBundle;
+import 'package:flutter/services.dart'
+    show SystemChrome, SystemNavigator, SystemUiMode, SystemUiOverlayStyle, rootBundle;
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
 import '../data/acfun_source.dart';
@@ -40,17 +54,64 @@ class _AndroidShellState extends State<AndroidShell> {
   final _dlSent = <String, double>{};
   bool _ready = false;
 
+  /// 「再按一次退出」的 SnackBar 宿主（MaterialApp 之上没有 ScaffoldMessenger，
+  /// 只能靠 key 从 State 里弹）
+  final _msgKey = GlobalKey<ScaffoldMessengerState>();
+  DateTime? _lastBackAt;
+
   @override
   void initState() {
     super.initState();
     _bridge = WebBridge(widget.source);
     DownloadManager.instance.addListener(_onDlChanged);
+    // v0.6.108：系统栏样式——两条栏都用应用底色 #181818（用户需求：
+    // 底部三键导航位置原本是纯黑，应与应用底色/底部导航栏一致）
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    SystemChrome.setSystemUIOverlayStyle(const SystemUiOverlayStyle(
+      statusBarColor: Color(0xFF181818),
+      statusBarIconBrightness: Brightness.light,
+      statusBarBrightness: Brightness.dark,
+      systemNavigationBarColor: Color(0xFF181818),
+      systemNavigationBarIconBrightness: Brightness.light,
+      systemNavigationBarDividerColor: Color(0xFF181818),
+      systemNavigationBarContrastEnforced: false,
+    ));
+    // v0.6.108：常开 WebView 远程调试（adb forward tcp:9222
+    // localabstract:webview_devtools_remote_<pid> 后即可用 CDP 取证）
+    InAppWebViewController.setWebContentsDebuggingEnabled(true);
   }
 
   @override
   void dispose() {
     DownloadManager.instance.removeListener(_onDlChanged);
     super.dispose();
+  }
+
+  /// v0.6.108 系统返回：先让页面处理（页内路由返回 / 退出全屏），
+  /// 页面答「已在最外层」才走双击退出。
+  Future<void> _handleSystemBack() async {
+    try {
+      final r = await _controller?.evaluateJavascript(
+          source: 'window.__VS_BACK__ ? window.__VS_BACK__() : false');
+      if (r == true) return; // 页面内部已返回
+    } catch (_) {
+      // 取不到页面状态（未加载/桥异常）→ 当作最外层处理
+    }
+    final now = DateTime.now();
+    if (_lastBackAt != null &&
+        now.difference(_lastBackAt!) < const Duration(seconds: 2)) {
+      _lastBackAt = null;
+      await SystemNavigator.pop();
+      return;
+    }
+    _lastBackAt = now;
+    _msgKey.currentState
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(const SnackBar(
+        content: Text('再按一次返回键退出应用'),
+        duration: Duration(seconds: 2),
+        behavior: SnackBarBehavior.floating,
+      ));
   }
 
   /// 下载任务状态/进度 → JS（window.__VS_DL__(id, json)），同 Windows 壳
@@ -169,71 +230,91 @@ window.addEventListener('unhandledrejection', function (e) {
     return MaterialApp(
       title: 'vshell',
       debugShowCheckedModeBanner: false,
+      scaffoldMessengerKey: _msgKey,
       theme: ThemeData(
         brightness: Brightness.dark,
         scaffoldBackgroundColor: const Color(0xFF181818),
       ),
-      home: Scaffold(
-        backgroundColor: const Color(0xFF181818),
-        body: Stack(
-          children: [
-            // 无条件渲染：controller 只能由 InAppWebView 的 onWebViewCreated
-            // 创建——条件渲染会死锁（_controller 恒 null，webview 永不创建）
-            InAppWebView(
-                // file:///android_asset/flutter_assets/assets/web/ —— Flutter 把
-                // pubspec assets 打包到 APK 的 assets/flutter_assets/ 下；
-                // 数据全走 vsBridge 桥（Dart dio），页面无 CORS 跨域请求
-                initialUrlRequest: URLRequest(
-                    url: WebUri(
-                        'file:///android_asset/flutter_assets/assets/web/app.html')),
-                initialSettings: InAppWebViewSettings(
-                  javaScriptEnabled: true,
-                  domStorageEnabled: true,
-                  databaseEnabled: true,
-                  mediaPlaybackRequiresUserGesture: false,
-                  allowFileAccess: true,
-                  allowUniversalAccessFromFileURLs: true, // file:// 页面跨域 XHR（hls.js 拉流）
-                  supportZoom: false,
-                  transparentBackground: false,
-                ),
-                initialUserScripts: _syncScripts(),
-                onWebViewCreated: (c) {
-                  _controller = c;
-                  debugPrint('[vs-android] webview created');
-                  // JS→Dart 桥：返回值自动序列化回 JS（callHandler Promise）
-                  c.addJavaScriptHandler(
-                    handlerName: 'vsBridge',
-                    callback: (args) {
-                      final raw =
-                          args.isNotEmpty ? '${args[0]}' : '';
-                      return _handleBridgeMessage(raw);
-                    },
-                  );
-                },
-                onLoadStart: (c, url) {
-                  debugPrint('[vs-android] loadStart $url');
-                  if (mounted) setState(() => _ready = false);
-                },
-                onLoadStop: (c, url) {
-                  debugPrint('[vs-android] loadStop $url');
-                  if (mounted) setState(() => _ready = true);
-                },
-                onConsoleMessage: (c, message) {
-                  debugPrint('[vs-android] console(${message.messageLevel}): '
-                      '${message.message}');
-                },
-                onReceivedError: (c, request, error) {
-                  debugPrint('[vs-android] httpError: ${request.url} '
-                      '-> ${error.type} ${error.description}');
-                },
-                shouldInterceptRequest: _intercept,
+      home: PopScope(
+        canPop: false, // v0.6.108：返回一律由 _handleSystemBack 决定
+        onPopInvokedWithResult: (didPop, result) {
+          if (didPop) return;
+          _handleSystemBack();
+        },
+        // Builder：MaterialApp 之上取不到 MediaQuery，insets 必须在其子树内取
+        child: Builder(builder: (ctx) {
+          final mq = MediaQuery.of(ctx);
+          final insets = mq.viewPadding;
+          debugPrint('[vs-android] insets top=${insets.top} '
+              'bottom=${insets.bottom} size=${mq.size} dpr=${mq.devicePixelRatio}');
+          return Scaffold(
+            backgroundColor: const Color(0xFF181818),
+            // v0.6.108：状态栏/导航栏区域留白（填应用底色 #181818），
+            // 内容不再被系统栏图标压住——上下边距 = 系统 insets
+            body: Padding(
+              padding: EdgeInsets.only(top: insets.top, bottom: insets.bottom),
+              child: Stack(
+                children: [
+                  // 无条件渲染：controller 只能由 InAppWebView 的 onWebViewCreated
+                  // 创建——条件渲染会死锁（_controller 恒 null，webview 永不创建）
+                  InAppWebView(
+                      // file:///android_asset/flutter_assets/assets/web/ —— Flutter 把
+                      // pubspec assets 打包到 APK 的 assets/flutter_assets/ 下；
+                      // 数据全走 vsBridge 桥（Dart dio），页面无 CORS 跨域请求
+                      initialUrlRequest: URLRequest(
+                          url: WebUri(
+                              'file:///android_asset/flutter_assets/assets/web/app.html')),
+                      initialSettings: InAppWebViewSettings(
+                        javaScriptEnabled: true,
+                        domStorageEnabled: true,
+                        databaseEnabled: true,
+                        mediaPlaybackRequiresUserGesture: false,
+                        allowFileAccess: true,
+                        allowUniversalAccessFromFileURLs: true, // file:// 页面跨域 XHR（hls.js 拉流）
+                        supportZoom: false,
+                        transparentBackground: false,
+                      ),
+                      initialUserScripts: _syncScripts(),
+                      onWebViewCreated: (c) {
+                        _controller = c;
+                        debugPrint('[vs-android] webview created');
+                        // JS→Dart 桥：返回值自动序列化回 JS（callHandler Promise）
+                        c.addJavaScriptHandler(
+                          handlerName: 'vsBridge',
+                          callback: (args) {
+                            final raw =
+                                args.isNotEmpty ? '${args[0]}' : '';
+                            return _handleBridgeMessage(raw);
+                          },
+                        );
+                      },
+                      onLoadStart: (c, url) {
+                        debugPrint('[vs-android] loadStart $url');
+                        if (mounted) setState(() => _ready = false);
+                      },
+                      onLoadStop: (c, url) {
+                        debugPrint('[vs-android] loadStop $url');
+                        if (mounted) setState(() => _ready = true);
+                      },
+                      onConsoleMessage: (c, message) {
+                        debugPrint('[vs-android] console(${message.messageLevel}): '
+                            '${message.message}');
+                      },
+                      onReceivedError: (c, request, error) {
+                        debugPrint('[vs-android] httpError: ${request.url} '
+                            '-> ${error.type} ${error.description}');
+                      },
+                      shouldInterceptRequest: _intercept,
+                    ),
+                  if (!_ready)
+                    const Center(
+                      child: CircularProgressIndicator(color: Color(0xFF0078D4)),
+                    ),
+                ],
               ),
-            if (!_ready)
-              const Center(
-                child: CircularProgressIndicator(color: Color(0xFF0078D4)),
-              ),
-          ],
-        ),
+            ),
+          );
+        }),
       ),
     );
   }

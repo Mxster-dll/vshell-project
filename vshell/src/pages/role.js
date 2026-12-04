@@ -24,6 +24,22 @@
   'use strict';
   var V = window.VShell = window.VShell || {};
 
+  /* v0.6.248：角色页顶部统计的「当前页面刷新入口」+ 聚合变更订阅（模块级只装一次）。
+   * 用户报告「合并视频后角色页顶部的统计没有变」——合并/拆分走的是
+   * V.aggregations 的组变更（createGroup/addToGroup/mergeGroups… 都会 notify），
+   * 原先角色页只在**聚合拉取**时写一次统计文案，组变更后没人重算 → 数字停在原处。
+   * onChange 不支持退订，所以订阅本身只注册一次，页面 destroy 时把入口置空。 */
+  var statsRefresh = null;
+  var aggStatsSubbed = false;
+  function ensureAggStatsSub() {
+    if (aggStatsSubbed || !V.aggregations || typeof V.aggregations.onChange !== 'function') return;
+    aggStatsSubbed = true;
+    V.aggregations.onChange(function () {
+      if (!statsRefresh) return;
+      try { statsRefresh(); } catch (e) { /* noop */ }
+    });
+  }
+
   /** v0.6.30 多源同名角色合并：角色页用**合并条目**（listAll = 激活源同名
    *  角色的 keywords/exclusions 并集——搜索时合并关键词和排除词；各源
    *  实际数据不修改，仅整合展示/匹配时合并）。listAll 找不到（角色在未
@@ -361,6 +377,16 @@
     // 时合并，各源实际数据不修改）
     var role = V.characters && V.characters.find ? mergedRole(name) : null;
     var state = { done: false };
+    // v0.6.252 ★关键（血泪）：角色页内搜索的状态**必须声明在 banner 构建之前**。
+    // 原先声明写在 mount 末尾的搜索块里（`var searchEls = null;`），而 banner
+    // 构建（约 697 行）先执行了 `searchEls = {input,count,clear,row}` —— 随后
+    // mount 主体顺序执行到那行声明，**初始化器把 searchEls 又清回 null**。
+    // 症状（实测）：过滤生效（searchQ 是同一个变量，mergedItems 读得到），但
+    // updateSearchCount() 在 `if (!searchEls …) return` 早退 →「找到 N 个」永不
+    // 显示、计数节点 0×0；清除按钮清得掉 searchQ 却清不掉输入框文字。
+    var searchQ = '';        // 当前查询（trim + 小写 + stripInvis）
+    var searchEls = null;    // {input, count, clear, row}
+    var searchTimer = null;  // 输入防抖
     var page = V.utils.el('div', { className: 'vshell-page vshell-role-page' });
     outlet.appendChild(page);
 
@@ -368,6 +394,8 @@
       page.appendChild(V.wall.empty('角色「' + name + '」不存在或已被删除', 'codicon-account'));
       return { destroy: function () { state.done = true; page.remove(); } };
     }
+    // v0.6.231：词表指纹基线（onChange 里比对，变更才重滤/重拉）
+    try { roleFp = wordsFp(); } catch (e) { roleFp = ''; }
 
     /* ---- 返回按钮（v0.6.53：浮动定位挂 page——参考详情页放置方式，
      *  绝对定位在角色背景左侧，不影响背景卡片位置；标题「角色主页」已删） ---- */
@@ -620,9 +648,64 @@
           return chipsRowEl;
         })(),
         (function () {
+          // v0.6.229：统计行右侧的「重新聚合」按钮（用户提问「为什么角色页只有
+          // kkav 的视频」→ 根因是搜索缓存分片停在站点故障期的残片，核心层已加
+          // 「耗尽过期」，这里给一个显式重拉入口：丢掉本角色所有（源×关键词）
+          // 分片，从各数据源重新拉取一次）
+          var row = V.utils.el('div', { className: 'vshell-role-stats-row' });
           statsEl = V.utils.el('div', { className: 'vshell-role-stats' }, '手动添加 '
             + V.characters.videosOf(role.name).length + ' · 聚合搜索计算中');
-          return statsEl;
+          row.appendChild(statsEl);
+          row.appendChild(V.utils.el('button', {
+            className: 'vshell-icon-btn vshell-role-reagg',
+            type: 'button',
+            title: '重新聚合（丢弃本角色的搜索缓存，从各数据源重新拉取）',
+            'aria-label': '重新聚合',
+            onclick: function () { reAggregate(); },
+          }, V.utils.el('span', { className: 'codicon codicon-refresh' })));
+          return row;
+        })(),
+        (function () {
+          // v0.6.251 用户需求：「我希望增加一个角色页内搜索功能」——按标题过滤
+          // 本页已取到的条目（本地/手动/聚合三段都过），结果太少时 applySearch
+          // 会自动继续聚合补拉。归一化与 kwHit 一致（小写 + stripInvis）。
+          var searchRow = V.utils.el('div', { className: 'vshell-role-search' });
+          var input = V.utils.el('input', {
+            className: 'vshell-role-search-input',
+            type: 'search',
+            placeholder: '在本角色内搜索…',
+            'aria-label': '在本角色内搜索',
+            oninput: function () {
+              if (searchTimer) clearTimeout(searchTimer);
+              searchTimer = setTimeout(function () {
+                searchTimer = null;
+                setQuery(input.value);
+              }, 220);
+            },
+            onkeydown: function (e) {
+              if (e.key === 'Escape') { e.preventDefault(); clearSearch(); return; }
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
+                setQuery(input.value);
+              }
+            },
+          });
+          var countEl = V.utils.el('span', { className: 'vshell-role-search-count' });
+          var clearBtn = V.utils.el('button', {
+            className: 'vshell-icon-btn vshell-role-search-clear',
+            type: 'button', title: '清除搜索', 'aria-label': '清除搜索',
+            onclick: function () {
+              clearSearch();
+              try { input.focus(); } catch (e) { /* noop */ }
+            },
+          }, V.utils.el('span', { className: 'codicon codicon-close' }));
+          searchRow.appendChild(V.utils.el('span', { className: 'codicon codicon-search vshell-role-search-icon' }));
+          searchRow.appendChild(input);
+          searchRow.appendChild(countEl);
+          searchRow.appendChild(clearBtn);
+          searchEls = { input: input, count: countEl, clear: clearBtn, row: searchRow };
+          return searchRow;
         })(),
       ]),
     ]);
@@ -660,18 +743,275 @@
     // 删除关键词/排除词等**无关变更**也会整排重建（innerHTML='' + 重建 mq →
     // 滚动动画重置闪动）。指纹不变时跳过重建。
     var mqFpLast = '';
-    // v0.6.72：当前墙的聚合组去重 seen（renderMerged 重建时重置，
-    // appendAggItems 增量沿用——同组只显示一张组卡，成员不再独立显示）
-    var grpSeen = {};
+    // v0.6.72 / v0.6.235：同组只显示一张卡（成员不再独立显示）。
+    // seen 不再自己维护——交给 V.wall.claimGroup/dedupItems 按**墙元素**记账
+    // （见 components/wall.js 的 hostSeen），与主页/搜索/历史等所有墙同一口径。
     var manualCount = V.characters.videosOf(role.name).length;
     // v0.5.6 第五轮：聚合按角色的**所有关键词**搜索；关键词被删光时兜底角色名
     function aggKws() {
       return role.keywords && role.keywords.length ? role.keywords : [role.name];
     }
 
-    function updateStats(aggCount) {
+    // v0.6.221 用户需求：「手动添加 0 · 聚合搜索 182」这里还要显示**一共目前
+    // 有多少卡片**。口径 = **当前真正渲染出来的卡片数**（墙模式数 `.vsc-video-card`；
+    // 抖音刷模式数 `.vshell-feed-slide`），因此与「聚合搜索 N」会不同——后者是取到
+    // 的聚合条数，经过组折叠（同组只留一张组卡）与去重后卡片更少。
+    // ★ 统计范围只数 `body` 内的卡：代表作滚动排挂在 `featuredHost`（body 的兄弟
+    // 节点，且 track 内 half 复制会让数量翻倍），不能计入。
+    var statsReady = false;   // 首轮聚合结果到达前保留「聚合搜索计算中」文案
+    var lastAggCount = 0;
+    function shownCardCount() {
+      try {
+        if (V.viewMode && V.viewMode.get() === 'feed') {
+          return body.querySelectorAll('.vshell-feed-slide').length;
+        }
+        return body.querySelectorAll('.vsc-video-card').length;
+      } catch (e) { return 0; }
+    }
+    /** v0.6.248：统计行两个口径（用户需求）——
+     *  · **总视频源数**：一个组按**组内视频数**计入（3 个成员的组 = 3）——"到底有多少个视频"
+     *  · **总视频卡片数**：一个组只计 1 ——"墙上会看到几张卡"
+     *  ★`agg.items` 在 drain 阶段就按**折叠键**去重（成员的键 = 组 id，即一个组只留一个
+     *  条目），所以源数必须回到组本身去数（`getGroup(gid).members.length`），
+     *  数 items 会把组算成 1、把源数据算少。 */
+    function groupOfIt(it) {
+      try {
+        if (!it || !it.id) return null;
+        if (V.aggregations.isGroupId(it.id)) return V.aggregations.getGroup(it.id);
+        if (it.sourceId) return V.aggregations.groupOf(it.sourceId, it.id);
+      } catch (e) { /* noop */ }
+      return null;
+    }
+    /** 总视频源数：组内成员全算、组外条目算 1。
+     *  ★同一组在 agg.items 里可能有多条（合并前它们是两张独立卡、合并后才指向同
+     *  一个组）——必须**按组去重**，否则 2 条同组成员 × 2 个成员 = 4（实测会把数字
+     *  算爆）。去重键与 foldedAggCount 同口径：组 → 组 id，其余 → 源:id。 */
+    function sourceCount(items) {
+      var seen = {}, n = 0;
+      (items || []).forEach(function (it) {
+        if (!it || !it.id) return;
+        var g = groupOfIt(it);
+        if (g && g.id) {
+          if (seen['g:' + g.id]) return;
+          seen['g:' + g.id] = 1;
+          n += (g.members && g.members.length) ? g.members.length : 1;
+          return;
+        }
+        var k = 'i:' + (it.sourceId || '') + ':' + it.id;
+        if (seen[k]) return;
+        seen[k] = 1;
+        n += 1;
+      });
+      return n;
+    }
+    /** 总视频卡片数：组折叠为 1。
+     *  ★自己实现（不用 foldedAggCount）：去重键必须与 sourceCount 用**同一个**
+     *  `groupOfIt` 口径——foldedAggCount 对「组 id 条目」只按 (源,组id) 折叠，
+     *  万一墙里同时出现组条目与它的成员条目就会算成 2 张卡（实测合成输入
+     *  5 源 / 2 卡），与源数口径打架。 */
+    function cardCount(items) {
+      var seen = {}, n = 0;
+      (items || []).forEach(function (it) {
+        if (!it || !it.id) return;
+        var g = groupOfIt(it);
+        var k = (g && g.id) ? ('g:' + g.id) : ('i:' + (it.sourceId || '') + ':' + it.id);
+        if (seen[k]) return;
+        seen[k] = 1;
+        n++;
+      });
+      return n;
+    }
+    function statsText() {
+      return '手动添加 ' + manualCount
+        + ' · 总视频源数 ' + sourceCount(agg.items)
+        + ' · 总视频卡片数 ' + cardCount(agg.items);
+    }
+    function refreshStats() {
+      if (state.done || !statsReady) return;
       var st = banner.querySelector('.vshell-role-stats');
-      if (st) st.textContent = '手动添加 ' + manualCount + ' · 聚合搜索 ' + aggCount;
+      if (!st) return;
+      st.textContent = statsText();
+    }
+    // v0.6.222 用户需求「每个组只计入一次」：**聚合条数**也要按组折叠——
+    // 原先是 `agg.items.length`（同组的每个成员各计 1），与卡片数口径不一致
+    // （实测 144 vs 153：27 张组卡背后有 33 个成员）。现在同组成员的条目只计 1，
+    // 组外条目按（源,id）各计 1。
+    function foldedAggCount(items) {
+      var seen = {}, n = 0;
+      (items || []).forEach(function (it) {
+        if (!it) return;
+        var g = null;
+        try {
+          g = (V.aggregations && V.aggregations.groupOf)
+            ? V.aggregations.groupOf(it.sourceId, it.id) : null;
+        } catch (e) { g = null; }
+        var k = (g && g.id) ? ('g:' + g.id) : ('i:' + String(it.sourceId) + ':' + String(it.id));
+        if (seen[k]) return;
+        seen[k] = 1;
+        n++;
+      });
+      return n;
+    }
+    // v0.6.222 诊断钩子（探针/排障用）：区分「原始聚合条数 / 按组折叠后条数 /
+    // 实际卡片数」——三者口径不同，混在一起最容易看错（探针实测 144/144/153）。
+    try {
+      window.__VS_ROLE_STATS__ = {
+        page: function () { return role.name; },
+        raw: function () { return agg.items.length; },
+        folded: function () { return foldedAggCount(agg.items); },
+        sources: function () { return sourceCount(agg.items); },   // 总视频源数（组按成员数）
+        cards: function () { return cardCount(agg.items); },       // 总视频卡片数（组算 1）
+        sourcesOf: function (items) { return sourceCount(items); },  // 公式自测（任意条目列表）
+        cardsOf: function (items) { return cardCount(items); },
+        items: function () { return agg.items.slice(); },
+        shown: shownCardCount,
+        refresh: refreshStats,
+        text: function () {
+          var st = banner.querySelector('.vshell-role-stats');
+          return st ? st.textContent : '';
+        },
+      };
+    } catch (e) { /* noop */ }
+    function updateStats(aggCount) {
+      if (typeof aggCount === 'number') { lastAggCount = aggCount; statsReady = true; }
+      var st = banner.querySelector('.vshell-role-stats');
+      if (st && statsReady && !state.done) st.textContent = statsText();
+    }
+    // 组变更（拖拽合并/拆分/删除组）→ 立刻重算统计文案
+    statsRefresh = function () { statsReady = true; refreshStats(); };
+    ensureAggStatsSub();
+
+    /** 单条是否仍符合**当前**词表/黑名单/管理表（与 feed 的 filter 同口径）——
+     *  v0.6.231：词表编辑后要立刻把已取到的旧条目下架（用户反馈「加了独立词
+     *  排除，但包含该词的视频还在」）。 */
+    function passAgg(it) {
+      if (!it || !it.id) return false;
+      try {
+        if (V.blacklist && V.blacklist.filter([it]).length === 0) return false;
+        if (!kwHit(it.title, aggKws())) return false;
+        if (exclHit(it.title, role.globalExclusions)) return false;
+        if (V.characters && V.characters.isManaged && V.characters.isManaged(it.id, it.sourceId)) return false;
+        if (V.characters && V.characters.isRoleExcluded
+            && V.characters.isRoleExcluded(role.name, it.sourceId, it.id)) return false;
+      } catch (e) { return true; }
+      return true;
+    }
+    /** 词表指纹（关键词 + 各关键词独立词排除 + 全局排除词）——变更才触发重滤/重拉 */
+    function wordsFp() {
+      try {
+        return JSON.stringify([aggKws(), role.kwExclusions || {}, role.globalExclusions || []]);
+      } catch (e) { return ''; }
+    }
+    /** 立刻按新词表下架已取到的条目（feed 队列/历史 + 本页聚合列表） */
+    function dropStaleAgg() {
+      Object.keys(agg.feeds).forEach(function (id) {
+        var s = agg.feeds[id];
+        if (!s || !s.kws) return;
+        Object.keys(s.kws).forEach(function (kw) {
+          var f = s.kws[kw];
+          if (f && typeof f.refilter === 'function') {
+            try { f.refilter(); } catch (e) { /* noop */ }
+          }
+        });
+      });
+      var before = agg.items.length;
+      agg.items = agg.items.filter(passAgg);
+      agg.localItems = agg.localItems.filter(passAgg);
+      if (agg.items.length !== before) {
+        statsReady = true;
+        lastAggCount = foldedAggCount(agg.items);
+      }
+      return before - agg.items.length;
+    }
+    /** 词表变更后的防抖**软刷新**（新规则下各源重新检索、增量补卡）——
+     *  ★不能用 reAggregate 的硬刷新：它先清空 agg.items、等网络回来才重渲染，
+     *  用户会看到旧卡滞留数秒（实测 +0.9s 仍留着已排除的卡）。软刷新保留已取到
+     *  的卡（dropStaleAgg 已把不合规的下架）并让哨兵/fetchAgg 增量补新。 */
+    var wordsTimer = null;
+    function softRescan() {
+      if (state.done) return Promise.resolve();
+      var ps = [];
+      Object.keys(agg.feeds).forEach(function (id) {
+        var s = agg.feeds[id];
+        if (!s || !s.kws) return;
+        Object.keys(s.kws).forEach(function (kw) {
+          var f = s.kws[kw];
+          if (f && typeof f.refresh === 'function') {
+            try { ps.push(f.refresh()); } catch (e) { /* noop */ }
+          }
+        });
+      });
+      agg.hasMore = true;
+      agg.srcRotate = 0;
+      agg.firstRound = true;
+      agg.issued = {};
+      return Promise.all(ps)
+        .then(function () { return waitIdle(); })
+        .then(function () { if (!state.done) return fetchAgg(); }, function () { /* noop */ });
+    }
+    function scheduleWordsRefresh() {
+      if (wordsTimer) clearTimeout(wordsTimer);
+      wordsTimer = setTimeout(function () {
+        wordsTimer = null;
+        if (state.done) return;
+        try { softRescan(); } catch (e) { /* noop */ }
+      }, 800);
+    }
+
+    // v0.6.231：页面侧词表指纹（挂载时初始化；characters.onChange 里比对）
+    var roleFp = '';
+
+    /** 重新聚合（v0.6.229）：把所有（源×关键词）feed 硬刷新（丢弃分片重拉）→
+     *  清空聚合态 → 重新渲染 + 重新取卡。用于「缓存停在故障期残片」导致的
+     *  内容长期不更新（用户提问「为什么角色页只有 kkav 的视频」）。 */
+    function reAggregate(opt) {
+      opt = opt || {};
+      if (state.done) return;
+      var ps = [];
+      var n = 0;
+      Object.keys(agg.feeds).forEach(function (id) {
+        var ks = agg.feeds[id] && agg.feeds[id].kws;
+        if (!ks) return;
+        Object.keys(ks).forEach(function (kw) {
+          var f = ks[kw];
+          if (!f) return;
+          n++;
+          if (typeof f.refresh === 'function') { ps.push(f.refresh({ hard: true })); }
+        });
+      });
+      if (!n) return;
+      if (V.toast && !opt.silent) V.toast.ok('正在从 ' + n + ' 个搜索源重新聚合…');
+      // 清聚合态（保留 feeds 实例——它们已带着新队列）
+      agg.items = [];
+      agg.hasMore = true;
+      agg.srcRotate = 0;
+      agg.firstRound = true;
+      agg.issued = {};
+      statsReady = false;
+      lastAggCount = 0;
+      collectManaged();
+      collectLocal();
+      // 等硬刷新落地（同时避开 agg.loading 在途窗口）再取卡
+      return Promise.all(ps)
+        .then(function () { return waitIdle(); })
+        .then(function () {
+          if (state.done) return;
+          renderByMode();
+          return fetchAgg();
+        })
+        .then(function () {
+          if (!state.done && V.toast && !opt.silent) V.toast.ok('重新聚合完成');
+        }, function () { /* noop */ });
+    }
+    /** 等到聚合取卡空闲（最多 3s）——refresh 期间可能有在途 fetchAgg */
+    function waitIdle() {
+      return new Promise(function (resolve) {
+        var tries = 0;
+        (function poll() {
+          if (state.done || (!agg.loading && !agg.failed) || tries++ > 30) return resolve();
+          setTimeout(poll, 100);
+        })();
+      });
     }
 
     /** 代表作滚动排（v0.5.6 第七轮需求 4：一排循环平滑滚动的视频卡片，
@@ -731,21 +1071,32 @@
             if (videos[j] && videos[j].id === fid) { fv = videos[j]; break; }
           }
         }
-        if (fv) {
-          videos = videos.filter(function (v) { return !v || v.id !== fv.id; });
-          fmVideos.push(fv);
-        }
+        // v0.6.240：快照残缺（老格式）/完全缺失（聚合页设的代表作）都要能出卡——
+        // featResolve 同步补 源/标题/封面/时长 + 组信息，缺的排异步详情补全。
+        var hm = featResolve(fid, fv);
+        videos = videos.filter(function (v) { return !v || v.id !== fid; });
+        fmVideos.push(hm);
+        if (hm._needFeat) featQueue(hm);
+        else if (!fv || !fv.sourceId || !fv.duration) featPersist(fid, hm);
       });
       // 代表作排只显示「设为代表作」的视频（fmVideos），不显示普通手动
       // 添加的视频——手动添加的视频只出现在下方内容区（mergedItems 的
       // manual 置顶段）。原代码 `fmVideos.concat(videos)` 把手动添加的
       // 全部视频也塞进代表作排，与「代表作」语义冲突。
       videos = fmVideos;
+      // v0.6.252：角色页内搜索对**代表作排也生效**（用户搜索时整页只留匹配项，
+      // 否则滚动排永远挂着几张不相关的卡；实测乱码查询下残留的 6 张卡 = 3 张
+      // 代表作 × 两个 half）。无标题的快照保留——featResolve 还没补全元数据时
+      // 不能凭标题判否，误吞代表作的代价更大。
+      if (searchQ) {
+        videos = videos.filter(function (v) { return !v || !v.title || searchHit(v); });
+      }
       // v0.6.43：重建前指纹比对——输出只由 fds/fms/fmVideos 决定；删除
       // 关键词/排除词、手动列表变化等无关变更触发 onChange→renderMarquee
       // 时数据未变 → 跳过重建（防滚动动画重置闪动）
       var mqFp = (fds || []).join(',') + '|' + JSON.stringify(fms || {}) + '|'
-        + (fmVideos || []).map(function (v) { return v && v.id; }).join(',');
+        + (fmVideos || []).map(function (v) { return v && v.id; }).join(',')
+        + '|q:' + searchQ;   // v0.6.252：查询变了也要重建（否则指纹相同会跳过）
       if (mqFp === mqFpLast) return;
       mqFpLast = mqFp;
       if (!videos.length) {
@@ -834,18 +1185,270 @@
       }
     }
 
-    /** 是否代表作（v0.5.6 第二十轮需求 4：多值数组判断；兼容旧单值） */
+    /** 是否代表作（v0.5.6 第二十轮需求 4：多值数组判断；兼容旧单值）
+     *  v0.6.243：**类型归一**——featured 里存的是字符串（setFeatured 写入），
+     *  而卡片 item.id 可能是数字（源接口 JSON）→ 直接用 indexOf 会漏判，
+     *  表现为「星标显示为未选中 / 点击变成重新添加」。 */
     function isFeat(id) {
       var f = role.featured;
-      return Array.isArray(f) ? f.indexOf(id) >= 0 : f === id;
+      var s = (id == null) ? '' : String(id);
+      if (Array.isArray(f)) {
+        for (var i = 0; i < f.length; i++) { if (f[i] != null && String(f[i]) === s) return true; }
+        return false;
+      }
+      return f != null && f !== '' && String(f) === s;
+    }
+
+    /** v0.6.243：本卡「可能被记为代表作」的全部 id 形态。
+     *  背景（用户报「点击代表作卡片的代表作按钮无法取消代表作」）：聚合卡
+     *  的 item.id 可能是组 id（grp:…），而代表作列表里存的可能是**成员 id**
+     *  （点收藏那时的卡片形态），两者对不上时：
+     *    ① 星标渲染成未选中（isFeat 漏判）→ 用户以为「不是代表作」；
+     *    ② 点击走「添加」分支 → 又写进一个别名 → 组里同一视频出现两张
+     *       代表作卡，取消一张另一张还在 ⇒ 用户看到「取消不掉」。
+     *  故：判定与取消都按「本卡 id + 所属组 id + 组成员裸 id」整集处理。 */
+    function featIdsOf(item) {
+      var out = [];
+      function push(x) {
+        if (x == null || x === '') return;
+        var s = String(x);
+        if (out.indexOf(s) < 0) out.push(s);
+      }
+      if (!item) return out;
+      push(item.id);
+      push(String(item.id || '').replace(/^local:/, ''));
+      var g = null;
+      try {
+        if (V.aggregations && V.aggregations.groupOf) g = V.aggregations.groupOf(item.sourceId, item.id);
+      } catch (e) { g = null; }
+      if (!g && /^grp:/.test(String(item.id || ''))) {
+        try { if (V.aggregations && V.aggregations.getGroup) g = V.aggregations.getGroup(item.id); } catch (e) { g = null; }
+      }
+      if (g) {
+        push(g.id);
+        (g.members || []).forEach(function (m) { if (m) push(m.id); });
+      }
+      return out;
+    }
+    /** 本卡是否已是代表作（任一等价 id 命中即算） */
+    function featOn(item) {
+      var ids = featIdsOf(item);
+      for (var i = 0; i < ids.length; i++) { if (isFeat(ids[i])) return true; }
+      return false;
+    }
+
+    /* ============================================================
+     * v0.6.240 代表作元数据自愈
+     * 用户反馈「代表作卡片依旧各种问题：黑屏，右上角圆点显示不对，右下角
+     * 时长不对」——根因是 v0.5.6 时代的快照只存 {id,title,cover,url,local}：
+     *   ① 无 sourceId → video-card 的「有解密器的源才解密」分支进不去
+     *      （17c/91n 的 enc_img 是 XOR 密文）→ poster 是密文 → 黑屏；
+     *      同时 groupOf(sourceId,id) 无从调用 → 缺聚合组角标（墙上同视频
+     *      是组卡、有品红圆点）→「右上角圆点显示不对」；
+     *      收藏/待看是 saved.isFav(id, sourceId) 按（源,id）查 → 源缺失
+     *      时查错键 → 圆点状态错；
+     *   ② 无 duration → 右下角时长徽章恒 00:00（墙上同视频 1:11:06）。
+     * 另：featured 里有 id 但没有快照（聚合页设的代表作）→ 整张卡不渲染。
+     * 自愈三层：featResolve（同步：url 解析源 + videoTable 补 title/pic/
+     * duration + 组对象兜底）→ 缺数据排入 featQueue（异步详情补全，成功后
+     * 写回 featuredMetas 快照并持久化 → characters.onChange → 本函数重建）。
+     * ============================================================ */
+    var FEAT_WAVE = 4, FEAT_GAP = 400, FEAT_MAX = 40, FEAT_TIMEOUT = 9000, FEAT_RETRY = 2;
+    var featPending = [], featTried = {}, featWrote = {}, featBusy = false, featCount = 0;
+
+    /** 同步自愈：把「快照可能残缺」还原成一个可直接渲染的 card item */
+    function featResolve(fid, raw) {
+      var m = {
+        id: fid,
+        title: (raw && raw.title) || '',
+        cover: (raw && (raw.cover || raw.pic)) || '',
+        pic: (raw && (raw.pic || raw.cover)) || '',
+        url: (raw && raw.url) || '',
+        pubdate: (raw && raw.pubdate) || 0,
+        duration: (raw && raw.duration) || 0,
+        stat: (raw && raw.stat) || null,
+        owner: (raw && raw.owner) || null,
+        tname: (raw && raw.tname) || '',
+        local: !!(raw && raw.local) || /^local:/.test(String(fid || '')),
+        sourceId: (raw && raw.sourceId) || '',
+      };
+      var isGrp = false;
+      try { isGrp = !!(V.aggregations && V.aggregations.isGroupId && V.aggregations.isGroupId(fid)); } catch (e) { isGrp = false; }
+      // ① 源：快照字段 → 快照 url（'#/video/<源>:<id>'）
+      if (!m.sourceId && m.url) {
+        var mm = /#\/video\/([^:\/]+):/.exec(String(m.url));
+        if (mm) { try { m.sourceId = decodeURIComponent(mm[1]); } catch (e) { m.sourceId = mm[1]; } }
+      }
+      // ② 组 id：元数据取组本身（封面/标题/归属源），时长取首个成员
+      if (isGrp) {
+        var go = null;
+        try { go = V.aggregations.getGroup(fid); } catch (e) { go = null; }
+        if (go) {
+          if (!m.title) m.title = go.title || '';
+          if (!m.pic) { m.pic = go.cover || ''; m.cover = m.pic; }
+          if (!m.sourceId) m.sourceId = go.coverSrc || '';
+          var mem = (go.members || [])[0];
+          if (!m.duration && mem && mem.src && V.videoTable) {
+            var mr = V.videoTable.get(mem.src, mem.id);
+            if (mr && mr.duration) m.duration = mr.duration;
+          }
+        }
+      }
+      // ③ 本地条目：cover/duration 取本地库（video-card 也会补 cover，这里补时长）
+      if (m.local && V.localVideos && V.localVideos.find) {
+        var lv = null;
+        try { lv = V.localVideos.find(fid); } catch (e) { lv = null; }
+        if (lv) {
+          if (!m.pic && lv.cover) { m.pic = lv.cover; m.cover = lv.cover; }
+          if (!m.duration && lv.duration) m.duration = lv.duration;
+          if (!m.sourceId) m.sourceId = lv.sourceId || 'local';
+        }
+      }
+      // ④ videoTable 补全（本源优先，再扫激活源）
+      if (!isGrp) {
+        var cands = [];
+        if (m.sourceId) cands.push(m.sourceId);
+        try {
+          (V.multisource.activeSources() || []).forEach(function (s) {
+            if (cands.indexOf(s) < 0) cands.push(s);
+          });
+        } catch (e) { /* noop */ }
+        for (var i = 0; i < cands.length; i++) {
+          var sid = cands[i];
+          if (!sid || sid === 'grp') continue;
+          var r = null;
+          try { r = V.videoTable.get(sid, fid); } catch (e) { r = null; }
+          if (!r) continue;
+          if (!m.title && r.title) m.title = r.title;
+          if (!m.pic && (r.cover || r.pic)) { m.pic = r.cover || r.pic; m.cover = m.pic; }
+          if (!m.duration && r.duration) m.duration = r.duration;
+          if (!m.sourceId) m.sourceId = sid;
+          if (m.title && m.pic && m.duration) break;
+        }
+      }
+      // 还需要什么（缺源/标题/封面/时长）→ 交给异步详情补全
+      m._needFeat = (!m.sourceId || !m.title || !m.pic || !m.duration);
+      return m;
+    }
+
+    function withFeatTimeout(p, ms) {
+      return new Promise(function (res) {
+        var t = setTimeout(function () { res(null); }, ms);
+        Promise.resolve(p).then(function (v) { clearTimeout(t); res(v); },
+          function () { clearTimeout(t); res(null); });
+      });
+    }
+    /** 异步补全成功 → 写回 featuredMetas 快照（持久化；onChange → renderMarquee 重建即自愈）
+     *  ★必须用 updateFeaturedMeta（不动 featured 列表）——setFeatured 是 toggle，
+     *  已在列表的 id 会被**移除**（等于删掉用户设的代表作）。 */
+    function featApply(fid, srcId, d, base) {
+      var live = mergedRole(role.name) || role;
+      var old = (live.featuredMetas || {})[fid] || {};
+      base = base || {};
+      // ★详情响应常常**没有时长**（17c/91n 的 data.video 无 time 字段，时长只在列表项里）
+      // → 合并时以 videoTable/快照的已知值为准，禁止用 0 覆盖（否则时长又变 00:00）。
+      var pic = d.pic || base.pic || old.pic || old.cover || '';
+      var snap = {
+        id: fid, bvid: old.bvid || fid,
+        title: d.title || base.title || old.title || '',
+        cover: pic, pic: pic,
+        sourceId: srcId || base.sourceId || old.sourceId || '',
+        duration: d.duration || base.duration || old.duration || 0,
+        stat: old.stat || null, owner: old.owner || null,
+        tname: d.tname || base.tname || old.tname || '',
+        pubdate: old.pubdate || d.pubdate || 0,
+        local: !!old.local || /^local:/.test(String(fid || '')),
+        url: (old.url && /#\/video\/[^:\/]+:/.test(String(old.url))) ? old.url
+          : ('#/video/' + ((srcId || base.sourceId) && (srcId || base.sourceId) !== 'local'
+            ? (srcId || base.sourceId) + ':' : '') + encodeURIComponent(fid)),
+      };
+      var up = V.characters.updateFeaturedMeta;
+      if (typeof up === 'function') {
+        try { up.call(V.characters, role.name, fid, snap); return; } catch (e) { /* noop */ }
+      }
+    }
+    /** 标题同源判定（去空白/标点后前 12 字互含）——跨源 id 会撞号
+     *  （kkav 51619 ≠ 91n 51619），已有标题时对不上就不采信该源的详情 */
+    function featTitleMatch(a, b) {
+      function norm(s) {
+        return String(s || '').toLowerCase()
+          .replace(/[\s,，。、·\-_\[\]【】()（）:：!！?？.|/\\'"]+/g, '');
+      }
+      var x = norm(a), y = norm(b);
+      if (!x || !y) return true;                 // 无标题可比 → 不拦
+      var n = Math.min(12, x.length, y.length);
+      return x.slice(0, n) === y.slice(0, n)
+        || x.indexOf(y.slice(0, n)) >= 0 || y.indexOf(x.slice(0, n)) >= 0;
+    }
+    function featFetch(job) {
+      var cands = [];
+      if (job.srcId) cands.push(job.srcId);
+      try {
+        (V.multisource.activeSources() || []).forEach(function (s) {
+          if (cands.indexOf(s) < 0) cands.push(s);
+        });
+      } catch (e) { /* noop */ }
+      cands = cands.filter(function (s) {
+        return s && s !== 'grp' && s !== 'local' && s !== 'local-private' && !/^local:/.test(s);
+      });
+      var i = 0;
+      function next() {
+        if (i >= cands.length || !(V.siteAdapters && V.siteAdapters.adapterFor)) return Promise.resolve(false);
+        var sid = cands[i++];
+        var ad = null;
+        try { ad = V.siteAdapters.adapterFor(sid); } catch (e) { ad = null; }
+        if (!ad || typeof ad.getVideoDetail !== 'function') return next();
+        return withFeatTimeout(ad.getVideoDetail(job.id), FEAT_TIMEOUT).then(function (d) {
+          if (d && d.title) {
+            if (job.title && !featTitleMatch(job.title, d.title)) return next();   // 撞号 → 换源
+            featApply(job.id, sid, d, job.base);
+            return true;
+          }
+          return next();
+        }, function () { return next(); });
+      }
+      featTried[job.id] = (featTried[job.id] || 0) + 1;
+      featCount++;
+      return next();
+    }
+    function scheduleFeatHeal() {
+      if (featBusy || !featPending.length || state.done) return;
+      featBusy = true;
+      setTimeout(function () {
+        if (state.done || !featPending.length) { featBusy = false; return; }
+        var wave = featPending.splice(0, FEAT_WAVE);
+        Promise.all(wave.map(function (job) { return featFetch(job); })).then(function () {
+          featBusy = false;
+          if (featPending.length) scheduleFeatHeal();
+        }, function () { featBusy = false; });
+      }, FEAT_GAP);
+    }
+    /** 缺数据 → 排入异步补全（每 id 最多 FEAT_RETRY 次、每会话 FEAT_MAX 条） */
+    function featQueue(m) {
+      if (!m || !m.id) return;
+      try { if (V.aggregations && V.aggregations.isGroupId && V.aggregations.isGroupId(m.id)) return; } catch (e) { /* noop */ }
+      if ((featTried[m.id] || 0) >= FEAT_RETRY || featCount >= FEAT_MAX) return;
+      for (var i = 0; i < featPending.length; i++) if (featPending[i].id === m.id) return;
+      featPending.push({ id: m.id, srcId: m.sourceId || '', title: m.title || '', base: m });
+      scheduleFeatHeal();
+    }
+    /** 同步已自愈、快照仍是旧形态 → 落盘一次（下次直接正确渲染，不再走自愈） */
+    function featPersist(fid, m) {
+      if (featWrote[fid]) return;
+      featWrote[fid] = true;
+      setTimeout(function () {
+        if (state.done) return;
+        try { featApply(fid, m.sourceId, { title: m.title, pic: m.pic, duration: m.duration, tname: m.tname }, m); }
+        catch (e) { /* noop */ }
+      }, 0);
     }
 
     /** 设为代表作按钮（v0.5.6 第十轮需求 3：风格与收藏/待看统一
      *  ——vsc-video-btn secondary，位置在收藏按钮旁边；
      *  需求 4：手动卡+聚合卡**所有**卡都挂） */
     function featureBtn(item) {
-      var on = isFeat(item.id);
-      return V.utils.el('button', {
+      var on = featOn(item);
+      var btn = V.utils.el('button', {
         className: 'vsc-video-btn secondary vsc-video-btn-feature' + (on ? ' is-active' : ''),
         type: 'button',
         title: on ? '取消代表作' : '设为代表作',
@@ -853,31 +1456,72 @@
         onclick: function (e) {
           e.preventDefault();
           e.stopPropagation();
-          if (!on) {
+          // v0.6.243：**点击时实时判定**（闭包里的 on 是建卡那一刻的旧值）——
+          // 代表作在别处被取消/添加过、或卡片来自组 id 形态时，陈旧星标会走
+          // 反分支：用户点「取消」却触发添加 ⇒ 表现成「取消不掉代表作」。
+          var live = featOn(item);
+          if (!live) {
             // 视频快照（聚合卡也有 pic 字段）：marquee 封面布局直接可用
             // v0.5.6 第十八轮需求 1：snap 必须带 local——本地视频设代表作
             // 后 fm 快照卡（marquee）没有 local 字段 → 缺本地圆点 → 与
             // 底部视频墙同一视频卡（有 .is-local 点）数量不一致
+            // v0.6.240：**快照必须存全 card 需要的字段**——老快照只有
+            // {id,title,cover,url,local}，于是滚动排卡：①无 sourceId → 卡片
+            // 不解密封面（17c/91n 的 enc_img 密文当 poster → 黑屏）、也不会
+            // 反查聚合组（缺左上/右上组角标）；②收藏/待看按 (源,id) 查，
+            // 源缺失时查错键 → 圆点状态错；③无 duration → 右下角时长恒 00:00。
             var snap = {
               id: item.id, bvid: item.bvid || item.id,
               title: item.title || '', cover: item.cover || item.pic || '',
+              pic: item.pic || item.cover || '',
+              sourceId: item.sourceId || '',
+              duration: item.duration || 0,
+              stat: item.stat || null,
+              owner: item.owner || null,
+              tname: item.tname || '',
               url: '#/video/' + (item.sourceId && item.sourceId !== 'local'
                 ? item.sourceId + ':' : '') + encodeURIComponent(item.id),
               pubdate: item.pubdate || 0,
-              local: !!item.local,
+              local: !!item.local || /^local:/.test(String(item.id || '')),
             };
             V.characters.setFeatured(role.name, item.id, snap);
           } else {
             // v0.5.6 第二十轮需求 4：多代表作——toggle 移除（不再清空全部）
-            V.characters.setFeatured(role.name, item.id);
+            // v0.6.243：按**整集等价 id** 逐个摘除——代表作列表里可能记的是
+            // 组 id 或另一个成员 id（聚合前/后点过星标），只摘 item.id 会
+            // 留下别名条目 ⇒ 同一视频在滚动排里「取消一张还剩一张」。
+            var liveRole = mergedRole(role.name) || role;
+            var cur = Array.isArray(liveRole.featured) ? liveRole.featured
+              : (liveRole.featured != null && liveRole.featured !== '' ? [liveRole.featured] : []);
+            featIdsOf(item).forEach(function (fid) {
+              for (var i = 0; i < cur.length; i++) {
+                if (cur[i] != null && String(cur[i]) === String(fid)) {
+                  V.characters.setFeatured(role.name, fid);
+                  break;
+                }
+              }
+            });
           }
           // role 是 chars 成员引用——featureds/featuredMetas 已被 setFeatured
           // 同步，无需手动赋值
           renderMarquee();
           renderMerged();
-          V.toast.ok(on ? '已取消代表作' : '已设为代表作');
+          // v0.6.243：就地刷新本按钮（页面重建被指纹守卫跳过时不留旧态）
+          var now = featOn(item);
+          try {
+            btn.classList.toggle('is-active', now);
+            btn.title = now ? '取消代表作' : '设为代表作';
+            btn.setAttribute('aria-label', btn.title);
+            var ic = btn.querySelector('.codicon');
+            if (ic) {
+              ic.classList.toggle('codicon-star-full', now);
+              ic.classList.toggle('codicon-star-empty', !now);
+            }
+          } catch (e2) { /* noop */ }
+          V.toast.ok(now ? '已设为代表作' : '已取消代表作');
         },
       }, V.utils.el('span', { className: 'codicon ' + (on ? 'codicon-star-full' : 'codicon-star-empty') }));
+      return btn;
     }
 
     /** v0.6.65：角色页卡左下角「从角色排除」按钮（悬停显示，黑名单钮旁）：
@@ -909,7 +1553,17 @@
           try { V.characters.removeRoleFromVideo(it.id, srcId, role.name); } catch (err) { /* noop */ }
           if (V.toast) V.toast.ok('已从「' + role.name + '」排除该视频');
           var card = b.closest ? b.closest('.vsc-video-card') : null;
-          if (card && card.remove) card.remove();
+          // v0.6.239 用户需求：被排除的卡淡出、其余视频**顺位滑动**补位
+          // （原实现 card.remove() 是瞬移，视觉上"跳"）。动画在墙宿主内做
+          // FLIP，卡片按 data-id 就地搬移，不重建页面、不丢滚动位置。
+          if (card) {
+            if (V.wall && V.wall.removeAnimated) {
+              try { V.wall.removeAnimated(card); } catch (err) { if (card.remove) card.remove(); }
+            } else if (card.remove) {
+              card.remove();
+            }
+          }
+          requestAnimationFrame(refreshStats);   // v0.6.222：移除卡后同步卡片总数
         },
       }, V.utils.el('span', { className: 'codicon codicon-close' }));
       return b;
@@ -955,6 +1609,85 @@
       sentinelIO.observe(sentinel);
     }
 
+    /* ===== v0.6.251 用户需求：「我希望增加一个角色页内搜索功能」 =====
+     * 语义：在**本角色页已有的条目**里按标题过滤（空格分词 = 全部命中 AND，
+     * 大小写不敏感、剥不可见字符——与 kwHit 同一套归一化，复用 V.utils.stripInvis）。
+     * ★这是**视图过滤**，绝不进 passAgg（passAgg 会把条目从 agg.items 里真删掉）。
+     * 结果太少时自动继续聚合拉取（最多 SEARCH_PULL_MAX 轮），避免"只搜到已加载的部分"。
+     * ★searchQ / searchEls / searchTimer 的**声明已上移到 mount 顶部**（v0.6.252：
+     * 写在这里会被 var 初始化器清掉 banner 阶段赋的值，见顶部注释）。 */
+    var SEARCH_PULL_MAX = 6;     // 自动补拉的轮数上限（每轮 = 一次 fetchAgg）
+    var SEARCH_MIN = 20;         // 匹配数到达这个值就不再补拉
+    function searchTerms() {
+      if (!searchQ) return [];
+      return searchQ.split(/\s+/).filter(Boolean);
+    }
+    function searchHit(it) {
+      var ts = searchTerms();
+      if (!ts.length) return true;
+      var raw = (it && it.title) || '';
+      var t = (V.utils && V.utils.stripInvis) ? V.utils.stripInvis(String(raw).toLowerCase()) : String(raw).toLowerCase();
+      for (var i = 0; i < ts.length; i++) if (t.indexOf(ts[i]) < 0) return false;
+      return true;
+    }
+    /** 当前 agg.items + 本地/手动段里命中查询的条数 */
+    function searchHits() {
+      var n = 0;
+      (agg.items || []).forEach(function (it) { if (searchHit(it)) n++; });
+      (agg.localItems || []).forEach(function (it) { if (searchHit(it)) n++; });
+      (agg.manualItems || []).forEach(function (it) { if (searchHit(it)) n++; });
+      return n;
+    }
+    function updateSearchCount(hits) {
+      if (!searchEls || !searchEls.count) return;
+      if (!searchQ) { searchEls.count.textContent = ''; searchEls.count.classList.remove('is-shown'); return; }
+      var h = typeof hits === 'number' ? hits : searchHits();
+      searchEls.count.textContent = h ? ('找到 ' + h + ' 个') : '没有匹配';
+      searchEls.count.classList.add('is-shown');
+    }
+    /** 应用查询：重建墙 + 结果太少时自动补拉（有更多数据才会拉） */
+    function applySearch() {
+      if (state.done) return;
+      renderedIds = {};
+      renderByMode();
+      renderMarquee();   // v0.6.252：代表作排同样按查询过滤（指纹含 searchQ）
+      updateSearchCount();
+      var rounds = 0;
+      var step = function () {
+        if (state.done || !searchQ) return;
+        var hits = searchHits();
+        if (hits >= SEARCH_MIN || !agg.hasMore || agg.loading || rounds >= SEARCH_PULL_MAX) {
+          updateSearchCount(hits);
+          return;
+        }
+        rounds++;
+        Promise.resolve()
+          .then(function () { return fetchAgg(); })
+          .then(step, step);
+      };
+      step();
+    }
+    /** 查询写入（输入/回车/防抖都走这里）：归一化 = 去首尾空白 + 小写 + 剥不可见字符 */
+    function setQuery(raw) {
+      var v = String(raw == null ? '' : raw).trim().toLowerCase();
+      if (V.utils && V.utils.stripInvis) v = V.utils.stripInvis(v);
+      if (v === searchQ) return;
+      searchQ = v;
+      applySearch();
+    }
+    function clearSearch() {
+      if (!searchQ && (!searchEls || !searchEls.input.value)) return;
+      searchQ = '';
+      if (searchEls) {
+        searchEls.input.value = '';
+        searchEls.count.textContent = '';
+        searchEls.count.classList.remove('is-shown');
+      }
+      renderedIds = {};
+      renderByMode();
+      renderMarquee();   // v0.6.252：清空查询 → 代表作排恢复
+    }
+
     /** 合并列表（v0.5.6 第十五轮需求 6：本地视频置顶 + 手动添加置顶 +
      *  聚合结果；按 id 去重）——wall/feed 两模式共用。
      *  顺序：本地（聚合里命中的）→ 手动添加 → 聚合网站结果
@@ -991,7 +1724,7 @@
           rest.push(it);
         }
       });
-      return local.concat(manual).concat(rest);
+      return searchQ ? local.concat(manual).concat(rest).filter(searchHit) : local.concat(manual).concat(rest);
     }
 
     /* ---- 视图模式（v0.5.6 第九轮，用户需求 2：角色页响应导航栏
@@ -1009,6 +1742,9 @@
         items: items,
         getMore: fetchAgg,     // 滑到底 → 聚合翻页（fetchAgg 尾部增量 updateItems）
       });
+      // v0.6.221：feed 的 slide 是异步挂载的 → 首帧 + 稍后再各刷一次卡片总数
+      requestAnimationFrame(refreshStats);
+      setTimeout(refreshStats, 600);
     }
 
     /** 增量追加聚合新卡（v0.5.6 第八轮需求 2：复用主页视频墙的平滑加载——
@@ -1017,9 +1753,11 @@
      *  v0.5.6 第九轮：feed 模式走 feedInst.updateItems（同样增量），
      *  尚未挂载（首帧空态）时先 renderFeed 重建 */
     function appendAggItems(items) {
+      requestAnimationFrame(refreshStats);   // v0.6.221：增量追加后刷新卡片总数
       if (V.viewMode && V.viewMode.get() === 'feed') {
         if (!feedInst || !feedInst.updateItems) renderFeed();
         if (feedInst && feedInst.updateItems) feedInst.updateItems(items || []);
+        publishWallCtx();
         return;
       }
       var host = body.querySelector('.vshell-role-gridhost');
@@ -1030,20 +1768,20 @@
       }
       // v0.6.0：聚合卡按 source-feed 取卡顺序（数据源返回顺序 + abcabc 轮转）
       // 追加，不再做播放量降序/本地置顶排序（本地视频已在 collectLocal 置顶）
-      // v0.6.72：增量追加同样折叠组内成员（沿用当前墙 grpSeen，同组只显示一张组卡）
+      // v0.6.72 / v0.6.235：增量追加同样折叠组内成员——逐条走 claimGroup(wrap,…)，
+      // 与全量 grid 共用「按墙元素记账」的去重状态（同组只显示第一张）
       var fresh = items.slice();
-      if (V.aggregations && V.aggregations.dedupWallItems) {
-        fresh = V.aggregations.dedupWallItems(fresh, grpSeen);
-      }
       var added = 0;
       fresh.forEach(function (it) {
         if (!it || !it.id || renderedIds[it.id]) return;
+        if (!searchHit(it)) return;   // v0.6.251：搜索中的增量追加同样过查询
+        if (V.wall && V.wall.claimGroup && !V.wall.claimGroup(wrap, it)) return;
         renderedIds[it.id] = true;
         // v0.5.6 第十二轮需求 8：代表作圆点
         // v0.6.32：增量追加卡同样排除当前角色头像
         var card = V.videoCard.create(it, {
           noRoleMeta: true, excludeRole: role.name, layout: V.wall.layout(),
-          featured: isFeat(it.id),
+          featured: featOn(it),
         });
         card.style.setProperty('--i', String(added % 12));
         // 第十轮需求 4：增量追加的聚合卡同样挂代表作按钮（actions 内）
@@ -1055,6 +1793,7 @@
         wrap.appendChild(card);
         added++;
       });
+      publishWallCtx();   // v0.6.179：聚合翻页增量追加后同步来源墙上下文
       setupSentinel();
     }
 
@@ -1063,15 +1802,26 @@
      *  已渲染 id，重建时旧卡加 .no-anim（animation:none），新卡保留
      *  vshell-rise；需求 5：角色主页卡片不显示角色名/icon（noRoleMeta）
      *  v0.5.6 第九轮：卡片布局随 V.wall.layout（标准/封面）切换 */
+    /** v0.6.179 用户需求：把「当前角色视频墙的条目列表」登记给抖音刷页——
+     *  从角色墙点卡进详情、再切抖音刷时，刷里应该是这张墙的内容、并停在原视频
+     *  （见 core/wallctx.js 的说明）。list 省略时按当前数据重算（增量追加后用）。 */
+    function publishWallCtx(list) {
+      if (!V.wallCtx) return;
+      var items = list || mergedItems();
+      // v0.6.235：来源墙列表同样按组去重（与视频墙同一口径——否则从角色墙切到
+      // 抖音刷时，同一组的两张卡会一起进刷）
+      if (V.aggregations && V.aggregations.dedupWallItems) {
+        items = V.aggregations.dedupWallItems(items.slice(), {});
+      }
+      V.wallCtx.set({ items: items, title: '角色：' + role.name, route: location.hash });
+    }
+
     var renderedIds = {};
     function renderMerged() {
       body.innerHTML = '';
-      // v0.6.72：组内成员只显示组（同组第一张折叠成组卡，其余跳过）
-      grpSeen = {};
+      requestAnimationFrame(refreshStats);   // v0.6.221：重建后刷新卡片总数（含各 return 分支）
       var merged = mergedItems();
-      if (V.aggregations && V.aggregations.dedupWallItems) {
-        merged = V.aggregations.dedupWallItems(merged, grpSeen);
-      }
+      publishWallCtx(merged);   // v0.6.179：这份列表就是「来源墙」（抖音刷页回查用）
       var host = V.utils.el('div', { className: 'vshell-role-gridhost' });
       body.appendChild(host);
       if (!merged.length) {
@@ -1084,7 +1834,10 @@
           return;
         }
         if (!agg.hasMore) {
-          host.appendChild(V.wall.empty('没有找到与「' + role.name + '」相关的视频', 'codicon-search'));
+          host.appendChild(V.wall.empty(searchQ
+            ? ('没有找到包含「' + searchQ + '」的视频')
+            : ('没有找到与「' + role.name + '」相关的视频'), 'codicon-search'));
+          if (searchQ) updateSearchCount(0);
           return;
         }
         setupSentinel();
@@ -1092,6 +1845,12 @@
       }
       var l = V.wall.layout();
       var wrap = V.utils.el('div', { className: 'vshell-wall' + (l === 'cover' ? ' is-cover' : '') });
+      // v0.6.235：宿主＝这条新墙元素 → 去重状态随墙重建；同组只显示第一张
+      if (V.wall && V.wall.dedupItems) merged = V.wall.dedupItems(merged, wrap);
+    // v0.6.187 用户需求：墙一出现就让顶栏的「卡片布局」按钮出现
+    //（没有墙的页面——详情/抖音刷/我的/设置——隐藏它）
+    if (V.navbar && V.navbar.syncLayoutBtn) { try { V.navbar.syncLayoutBtn(); } catch (e) { /* noop */ } }
+
       merged.forEach(function (it, i) {
         // v0.5.6 第十二轮需求 8：代表作卡右上角圆点（savedMarks is-featured-mark）
         // v0.6.32：视频墙左上角排除**当前角色**头像（多角色视频显示其他角色）
@@ -1131,7 +1890,7 @@
      *  不被该关键词的独立词排除覆盖；无独立词排除时退化为包含判断。 */
     function kwHit(title, kws) {
       if (!title) return false;
-      var low = String(title).toLowerCase();
+      var low = V.utils.stripInvis(String(title).toLowerCase());   // v0.6.233 剥不可见字符
       var kweMap = (role && role.kwExclusions) || {};
       return kws.some(function (k) {
         if (!k) return false;
@@ -1146,9 +1905,10 @@
     /** v0.6.31 全局排除词命中——标题含任一全局排除词 → true（聚合/本地都要剔除） */
     function exclHit(title, excls) {
       if (!title || !excls || !excls.length) return false;
-      var low = String(title).toLowerCase();
+      var low = V.utils.stripInvis(String(title).toLowerCase());   // v0.6.233
       return excls.some(function (x) {
-        return x && low.indexOf(String(x).toLowerCase()) >= 0;
+        var w = V.utils.stripInvis(String(x || '').toLowerCase());
+        return w && low.indexOf(w) >= 0;
       });
     }
 
@@ -1337,14 +2097,184 @@
               if (vt[vid]) meta = vt[vid];
             } catch (e) { /* noop */ }
           }
-          agg.manualItems.push({
+          /* ★v0.6.212：元数据三级补全（用户报「角色主页里大量数字标题、无封面视频」）
+             manManaged 只存裸 id（`{id:true}`），title/pic 全靠 charVideos 快照或旧
+             `videos.<src>` 表——两者常年为空（实测台北娜娜段1：kkav 45 条里 1 条有
+             元数据、17c 28 条 0 条），于是卡片落到 `title=String(vid)` + `pic=''`。
+             更糟的是 video-card 对「pic 为空」的卡片走占位分支、**不会**触发
+             refreshCover → 永远不会自愈（数字标题常驻）。这里先查本源 videoTable、
+             再跨源查（id 会被记错源：如 51619 记在 kkav 名下、实际是 91n 的），
+             都查不到就交给后台限速波次探测适配器（见 fetchMetaWaves）。 */
+          var resolved = resolveMeta(srcId, vid);
+          if (resolved) {
+            meta = resolved.meta;
+            if (resolved.src) srcId = resolved.src;
+          }
+          var title = (meta && (meta.title || meta.name)) || '';
+          var pic = (meta && (meta.cover || meta.pic)) || '';
+          var it = {
             id: vid,
             sourceId: srcId,
-            title: (meta && meta.title) || String(vid),
-            pic: (meta && (meta.cover || meta.pic)) || '',
+            title: title || String(vid),
+            pic: pic,
+            duration: (meta && meta.duration) || 0,
             _managed: true,
-          });
+          };
+          if (!title || !pic) it._needMeta = true;   // 交后台补全（拿到后就地改卡）
+          agg.manualItems.push(it);
         });
+      });
+      scheduleMetaBackfill();
+    }
+
+    /* ---------------- v0.6.212 段1 元数据后台补全（限速波次） ----------------
+     * 为什么需要：段1 的 id 只有裸 id，元数据要靠适配器详情接口取；一次并发几十
+     * 个请求会把站点打爆（也会拖慢首屏）→ 每波 META_WAVE 条、间隔 META_GAP，
+     * 会话内最多 META_MAX 条；失败过的 (源,id) 最多重试 META_RETRY 次。
+     * 成功后就地改卡（标题/封面/时长/数据源标签/链接）——不重建卡片节点，
+     * 避免整墙重排与入场动画重播。 */
+    var META_MAX = 60, META_WAVE = 4, META_GAP = 400, META_TIMEOUT = 9000;
+    /* ★v0.6.236 修 bug：原实现用 `metaTried` 在**扫描阶段**给全部待办打标、
+     *  却只发起第一波 META_WAVE 条 ⇒ 第 5 条起永远拿不到元数据（实测手动表
+     *  17c 28 条只有前 4 条被补全，其余停在「裸 id 标题 + 无封面」）。
+     *  现在改为「发起即记账」的 `metaFail` 计数器，最多 META_RETRY 次机会，
+     *  波次一直推进到无待办。 */
+    var META_RETRY = 2;
+    var metaFail = {};
+    var metaBusy = false, metaCount = 0;
+
+    /** 视频在某源的 videoTable 元数据（title+cover 都有才算命中） */
+    function vtMeta(srcId, vid) {
+      try {
+        var m = V.videoTable && V.videoTable.get ? V.videoTable.get(srcId, vid) : null;
+        return (m && m.title && (m.cover || m.pic)) ? m : null;
+      } catch (e) { return null; }
+    }
+    /** 候选源（本源优先；只取激活源——它们的适配器已加载） */
+    function metaCandidates(srcId) {
+      var out = [];
+      function push(s) { if (s && s !== 'local' && s !== 'grp' && out.indexOf(s) < 0) out.push(s); }
+      push(srcId);
+      try { (V.multisource.activeSources() || []).forEach(push); } catch (e) { /* noop */ }
+      return out;
+    }
+    /** ①本源 videoTable ②跨源 videoTable（命中即认那个源） */
+    function resolveMeta(srcId, vid) {
+      var own = vtMeta(srcId, vid);
+      var cands = metaCandidates(srcId);
+      for (var i = 0; i < cands.length; i++) {
+        var m = vtMeta(cands[i], vid);
+        if (m) return { src: cands[i], meta: m };
+      }
+      return own ? { src: srcId, meta: own } : null;
+    }
+    function withTimeout(p, ms) {
+      return Promise.race([p, new Promise(function (_, rej) {
+        setTimeout(function () { rej(new Error('meta timeout')); }, ms);
+      })]);
+    }
+    /** 单个条目：逐候选源问详情，取第一个有 title 的 */
+    function fetchMeta(it) {
+      var cands = metaCandidates(it.sourceId);
+      var i = 0;
+      function attempt() {
+        if (i >= cands.length) return Promise.resolve(false);
+        var sid = cands[i++];
+        var ad = null;
+        try { ad = V.siteAdapters.adapterFor(sid); } catch (e) { ad = null; }
+        if (!ad || typeof ad.getVideoDetail !== 'function') return attempt();
+        return withTimeout(Promise.resolve().then(function () {
+          return ad.getVideoDetail(it.id);
+        }), META_TIMEOUT).then(function (d) {
+          if (d && d.title) { applyMeta(it, sid, d); return true; }
+          return attempt();
+        }, function () { return attempt(); });
+      }
+      return attempt();
+    }
+    function applyMeta(it, srcId, d) {
+      it.sourceId = srcId;
+      if (d.title) it.title = d.title;
+      if (d.duration) it.duration = d.duration;
+      if (d.pic) it.pic = d.pic;
+      delete it._needMeta;
+      try {
+        // blob:（17c/91n 详情解密后）不可持久化 → 交给 videoTable 的校验自己拒绝
+        if (V.videoTable && V.videoTable.touchDetail) V.videoTable.touchDetail(srcId, it.id, d);
+      } catch (e) { /* noop */ }
+      patchCard(it);
+    }
+    /** 就地改卡：标题 / 时长徽章 / 数据源标签 / 详情链接 / 封面 + 撤占位 */
+    function patchCard(it) {
+      if (!body || !it || !it.id) return;
+      var src = it.sourceId || '';
+      var href = '#/video/' + (src && src !== 'local' ? src + ':' : '') + encodeURIComponent(it.id);
+      var cards = [];
+      try { cards = body.querySelectorAll('.vsc-video-card'); } catch (e) { return; }
+      Array.prototype.forEach.call(cards, function (card) {
+        if (card.getAttribute('data-id') !== String(it.id)) return;
+        card.setAttribute('data-src', src);
+        var links = card.querySelectorAll('a');
+        Array.prototype.forEach.call(links, function (a) {
+          if (/^#\/video\//.test(a.getAttribute('href') || '')) a.setAttribute('href', href);
+        });
+        var tEl = card.querySelector('.vsc-video-title, .vsc-video-title-cover');
+        if (tEl && it.title) { tEl.textContent = it.title; tEl.setAttribute('title', it.title); }
+        var media = card.querySelector('a.vsc-video-media');
+        if (media && it.title) media.setAttribute('aria-label', it.title);
+        if (it.duration) {
+          var b = card.querySelector('.vsc-video-badge-text');
+          if (b && V.utils && V.utils.fmtTime) {
+            b.textContent = V.utils.fmtTime(it.duration);
+            b.setAttribute('data-duration', V.utils.fmtTime(it.duration));
+          }
+        }
+        var sEl = card.querySelector('.vsc-video-src');
+        if (sEl && V.videoCard && V.videoCard.sourceLabel) {
+          sEl.textContent = V.videoCard.sourceLabel(src);
+        }
+        var v = card.querySelector('video.vsc-video');
+        if (v && it.pic) {
+          v.poster = it.pic;
+          card.classList.remove('is-local-nocover');
+          card.classList.add('has-cover');
+          var ph = card.querySelector('.vsc-video-placeholder');
+          if (ph && ph.parentNode) ph.parentNode.removeChild(ph);
+        }
+      });
+    }
+    function scheduleMetaBackfill() {
+      if (metaBusy || state.done || metaCount >= META_MAX) return;
+      var pend = [];
+      (agg.manualItems || []).forEach(function (it) {
+        if (!it || !it._needMeta || !it.id) return;
+        var key = it.sourceId + '|' + it.id;
+        if ((metaFail[key] || 0) >= META_RETRY) return;
+        pend.push(it);   // ★v0.6.236：不在扫描阶段记账
+      });
+      if (!pend.length) return;
+      var wave = pend.slice(0, META_WAVE);
+      metaBusy = true;
+      Promise.all(wave.map(function (it) {
+        var key = it.sourceId + '|' + it.id;
+        // ★v0.6.236 记账只在**真正发起**的这 N 条上（每次波次 ≤META_RETRY 次机会）
+        metaFail[key] = (metaFail[key] || 0) + 1;
+        return fetchMeta(it).then(function (ok) {
+          if (ok) { metaCount++; delete metaFail[key]; }
+          return ok;
+        }, function () { return false; });
+      })).then(function () {
+        metaBusy = false;
+        if (state.done || metaCount >= META_MAX) return;
+        // 一直推进：还有待办（未解析且未超重试预算）就排下一波；全部落地时递归自然终止
+        if (pend.length > wave.length || metaFailPending()) setTimeout(scheduleMetaBackfill, META_GAP);
+      });
+    }
+    /** 是否还有「未解析但仍有重试机会」的条目（决定是否再排一波） */
+    function metaFailPending() {
+      return (agg.manualItems || []).some(function (it) {
+        if (!it || !it._needMeta || !it.id) return false;
+        return (metaFail[it.sourceId + '|' + it.id] || 0) < META_RETRY;
       });
     }
 
@@ -1359,6 +2289,13 @@
         if (!kwHit(lv.title, kws)) return;
         if (exclHit(lv.title, role.globalExclusions)) return;   // v0.5.9 全局排除词
         if (!lv.sourceId) lv.sourceId = 'local';   // 归属标注（详情路由）
+        // v0.6.238：角色级排除同样作用于**本地副本**——排除的是「这个视频」，
+        // 按内容身份（cid）匹配，否则被排除的视频会以本地卡形态回到角色页
+        if (V.characters && V.characters.isRoleExcluded) {
+          try {
+            if (V.characters.isRoleExcluded(role.name, lv.sourceId, lv.id)) return;
+          } catch (e) { /* noop */ }
+        }
         agg.localItems.push(lv);
       });
     }
@@ -1376,7 +2313,10 @@
     function dedupKeyOf(it) {
       if (!it || !it.id) return '';
       if (V.aggregations.isGroupId(it.id)) return it.id;
-      if (it.sourceId && it.sourceId !== 'local') {
+      if (it.sourceId) {
+        // v0.6.224：不再排除 sourceId==='local'（未分组本地源）——否则同一视频
+        // 的本地副本与在线成员拿到不同去重键 → 同墙两张卡
+        //（配合 video-card 的组卡门槛解禁、contentid 的标题合并）
         try {
           var g0 = V.aggregations.groupOf(it.sourceId, it.id);
           if (g0) return g0.id;
@@ -1443,7 +2383,7 @@
         var fresh = drain();
         agg.loading = false;
         agg.hasMore = anyUndone();
-        updateStats(agg.items.length);
+        updateStats(foldedAggCount(agg.items));
         if (firstTime) {
           // 首帧：renderMerged 渲染 manual 卡 + 聚合空态/哨兵（本地→手动→聚合
           // 顺序正确）。只此一次全量重建，之后增量追加。
@@ -1467,7 +2407,7 @@
             if (state.done) return;
             var again = drain();
             agg.hasMore = anyUndone();
-            updateStats(agg.items.length);
+            updateStats(foldedAggCount(agg.items));
             if (again.length) {
               appendAggItems(again);
             } else if (!agg.hasMore) {
@@ -1501,6 +2441,19 @@
     var offLayout = V.wall ? V.wall.onLayoutChange(renderByMode) : null;
     // 角色数据变化（手动列表增减/元数据刷新）→ 重建内容区
     var offChars = V.characters ? V.characters.onChange(function () {
+      // v0.6.231：★词表（关键词/独立词排除/全局排除词）编辑后页面侧 `role`
+      // 是**挂载时的快照**，不改就等于继续用旧规则（用户反馈「加了独立词排除，
+      // 包含该词的视频还在」的第二层原因）。先刷新快照，再按新规则下架旧条目，
+      // 最后防抖重拉一次。
+      var fpBefore = roleFp;
+      var fresh = mergedRole(name);
+      if (fresh) role = fresh;
+      var fpAfter = wordsFp();
+      if (fpAfter !== fpBefore) {
+        roleFp = fpAfter;
+        try { dropStaleAgg(); } catch (e) { /* noop */ }
+        scheduleWordsRefresh();
+      }
       collectManaged();   // v0.6.64：手动管理表变化 → 段1 重新收集
       renderByMode();
       renderMarquee();
@@ -1510,6 +2463,9 @@
     return {
       destroy: function () {
         state.done = true;
+        statsRefresh = null;   // v0.6.248：本页不再接收聚合变更（订阅本身模块级只装一次）
+        if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }   // v0.6.251
+        if (wordsTimer) { clearTimeout(wordsTimer); wordsTimer = null; }
         if (offMode) { try { offMode(); } catch (e) { /* noop */ } offMode = null; }
         if (offLayout) { try { offLayout(); } catch (e) { /* noop */ } offLayout = null; }
         if (offChars) { try { offChars(); } catch (e) { /* noop */ } offChars = null; }

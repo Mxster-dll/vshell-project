@@ -18,6 +18,15 @@
   var V = window.VShell = window.VShell || {};
 
   var MAX_STEPS = 256;   // 单轮取数步数上限（防极端卡死）
+  /* ★ v0.6.195：预取空转上限。首屏「每个激活源至少出一条」的等待分支里，若某源
+   *   **永远没货**（kkav 对该标签 0 结果、local/local-private 不参与站点搜索），而
+   *   其它源还有 more，旧逻辑就会无条件 `prefetchAll().then(step)` 永久空转：
+   *   `state.firstRound` 永远不置 false（那行在 idsU 为空的路径上）、`state.loading`
+   *   永远 true → 首屏只出「一轮卡」后再也不加载（用户报的「聚合搜索好像只能搜索出
+   *   很少的结果」，实测 3 张卡、q=79/87 的队列一动不动、ready 每秒刷 8 次）。
+   *   连续 SPIN_MAX 轮预取后**总队列长度毫无变化** → 认定这些源本轮没货，标记为已出过
+   *   货并落到源轮转（有货的源继续出卡）。旋转分支同款保护，避免任何无限空转。 */
+  var SPIN_MAX = 3;
 
   function mount(outlet, params, query) {
     var state = {
@@ -167,6 +176,17 @@
       return false;
     }
 
+    /** 全部 feed 的待供应队列总量（v0.6.195：判定一轮预取是否带来任何进展） */
+    function totalQueue() {
+      var n = 0;
+      var ids = Object.keys(state.srcs);
+      ids.forEach(function (id) {
+        var ks = state.srcs[id].kws;
+        Object.keys(ks).forEach(function (kw) { n += ks[kw].size(); });
+      });
+      return n;
+    }
+
     /** 渲染窗口目标：当前已渲染 + 一窗 */
     function windowTarget(renderedCount) {
       return renderedCount + V.multisource.windowSize();
@@ -185,6 +205,48 @@
       return Promise.all(pend);
     }
 
+    /** v0.6.228 用户报「聚合搜索好像也搜不出东西」：全源不可达时结果恒为空，
+     *  与「这个标签真的没结果」在 UI 上无法区分 → 全源 down 且墙上 0 卡时落一张
+     *  说明卡（附「重试」= 重置状态并重建 feeds 重新走一遍）。 */
+    function allDown() {
+      var ids = srcIds();
+      if (!ids.length || !V.sourceHealth || !V.sourceHealth.isDown) return false;
+      for (var i = 0; i < ids.length; i++) { if (!V.sourceHealth.isDown(ids[i])) return false; }
+      return true;
+    }
+    function maybeDownNotice(wall) {
+      if (wall && wall.children.length > 0) {
+        // 已有真结果 → 撤掉旧提示（源恢复后不该留一张「不可达」卡）
+        var old = wallHost.querySelector('.vshell-aggs-down');
+        if (old && old.parentNode) old.parentNode.removeChild(old);
+        return;
+      }
+      if (wallHost.querySelector('.vshell-aggs-down')) return;
+      var names = srcIds().map(function (i) {
+        return (V.sourceHealth && V.sourceHealth.srcName) ? V.sourceHealth.srcName(i) : i;
+      }).join('、');
+      var btn = V.utils.el('button', {
+        className: 'vshell-btn vshell-btn-secondary vshell-src-retry',
+        type: 'button',
+        onclick: function () {
+          if (state.done && !kws().length) return;
+          state.srcs = {};
+          state.loading = false;
+          state.done = false;
+          state.firstRound = true;
+          state.issued = {};
+          state.srcRotate = 0;
+          render();
+        },
+      }, '重试');
+      var text = allDown()
+        ? ('数据源当前不可达（' + names + '），聚合搜索暂时没有结果')
+        : ('暂时没有取到结果（' + names + ' 可能不可达，或该标签暂无内容）');
+      var node = V.wall.empty(text, 'codicon-error', btn);
+      node.classList.add('vshell-aggs-down');
+      wallHost.appendChild(node);
+    }
+
     /** 轮换取数（墙模式哨兵触发）：目标 = 窗口预算；源轮转取卡 → 队列不足
      *  → 各 feed ready（预取）→ 再取 */
     function loadMore() {
@@ -197,9 +259,17 @@
       var appended = 0;
       var steps = 0;
       var target = windowTarget(wall.children.length);
+      var spin = 0, lastQ = -1;
+      /** 还能再预取一轮吗（连续 SPIN_MAX 轮总队列零增长 → 停止空转，见 SPIN_MAX） */
+      function canSpin() {
+        var q = totalQueue();
+        if (q === lastQ) spin++; else { spin = 0; lastQ = q; }
+        return spin < SPIN_MAX;
+      }
 
       function finish() {
         state.loading = false;
+        maybeDownNotice(wall);   // v0.6.228：全源不可达 + 0 卡 → 说明原因（附重试）
         if (allExhausted()) {
           state.done = true;
           if (sentinelEl) sentinelEl.el.remove();
@@ -237,8 +307,9 @@
               step();
               return;
             }
-            // 未出过货的源暂无货：预取后重试
-            if (anyUndone()) {
+            // 未出过货的源暂无货：预取后重试（★有界——永久没货的源不得空转，
+            //   否则首屏停在「一轮卡」且 state.loading 永远 true，见 SPIN_MAX）
+            if (anyUndone() && canSpin()) {
               prefetchAll().then(function () { step(); });
               return;
             }
@@ -256,8 +327,8 @@
           step();
           return;
         }
-        // 队列耗尽 → 预取再取
-        if (anyUndone()) {
+        // 队列耗尽 → 预取再取（同样有界，防「源永久无货」空转）
+        if (anyUndone() && canSpin()) {
           prefetchAll().then(function () { step(); });
           return;
         }
@@ -327,6 +398,13 @@
         var out = [];
         var steps = 0;
         var target = V.multisource.windowSize();
+        var spin2 = 0, lastQ2 = -1;
+        /** 同 loadMore 的 canSpin（feed 模式各有一份独立计数） */
+        function canSpin2() {
+          var q = totalQueue();
+          if (q === lastQ2) spin2++; else { spin2 = 0; lastQ2 = q; }
+          return spin2 < SPIN_MAX;
+        }
         function finish2() {
           state.loading = false;
           if (allExhausted()) state.done = true;
@@ -349,7 +427,7 @@
                 if (itemU) { state.issued[idU] = true; out.push(itemU); step2(); return; }
                 step2(); return;
               }
-              if (anyUndone()) {
+              if (anyUndone() && canSpin2()) {
                 prefetchAll().then(function () { step2(); });
                 return;
               }
@@ -360,7 +438,7 @@
           }
           var item = takeOne();
           if (item) { out.push(item); step2(); return; }
-          if (anyUndone()) {
+          if (anyUndone() && canSpin2()) {
             prefetchAll().then(function () { step2(); });
             return;
           }
@@ -388,6 +466,8 @@
           if (!page.isConnected || g !== feedGen) return;
           if (res && res.items && res.items.length) {
             feedInst = V.feed.mount(wallHost, { items: res.items, getMore: feedMore });
+          } else if (allDown()) {
+            maybeDownNotice(null);   // v0.6.228：全源不可达 → 说明原因而不是「还没有搜索标签」
           } else {
             wallHost.appendChild(V.wall.empty(
               '还没有搜索标签——在顶部搜索框输入关键词后按 Ctrl+Enter 添加，将多源轮转混流整合各标签的搜索结果',

@@ -192,8 +192,20 @@
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
+  /** 不可见/格式控制字符（v0.6.233）——站点标题里会夹这类字符，
+   *  肉眼完全不可见，却会让「按原文子串匹配」的逻辑失配。
+   *  ★实例：17c「AI换脸：欧阳<U+00AD>娜娜无码中出两连发」——软连字符夹在
+   *  「欧阳」与「娜娜」之间 ⇒ 角色「娜娜」的独立词排除「欧阳娜娜」匹配不到
+   *  ⇒ 词内的「娜娜」被当成独立出现 ⇒ 该视频漏进角色页。
+   *  凡「标题匹配 / 标题去重」前一律先剥掉（不改动显示与存储的原文）。 */
+  var INVIS_RE = /[\u00AD\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0]/g;
+  function stripInvis(s) {
+    return String(s == null ? '' : s).replace(INVIS_RE, '');
+  }
+
   V.utils = {
     el: el,
+    stripInvis: stripInvis,
     fmtTime: fmtTime,
     fmtCount: fmtCount,
     sanitizeFilename: sanitizeFilename,

@@ -26,7 +26,9 @@
   'use strict';
   var V = window.VShell = window.VShell || {};
 
-  var MEDIA_RE = /\.(mp4|webm|m4s|m4a|ts|mov|mkv|flv|avi|wav|ogg|opus|aac|mp3)(\?|#|$)/i;
+  // v0.6.159：补 m3u8——播放列表过去不在嗅探范围内，导致 HLS 视频（hls.js + MSE）
+  // 的下载目标只能退到「最后一个分片」，下载按钮抓到的是一段几秒的碎片。
+  var MEDIA_RE = /\.(mp4|webm|m4s|m4a|ts|mov|mkv|flv|avi|wav|ogg|opus|aac|mp3|m3u8)(\?|#|$)/i;
   var TYPE_EXT = {
     'video/mp4': 'mp4', 'video/webm': 'webm', 'video/mp2t': 'ts',
     'video/quicktime': 'mov', 'video/x-matroska': 'mkv', 'video/x-flv': 'flv',
@@ -180,7 +182,7 @@
    *  返回 true=完成 / false=用户取消 / 抛错=失败 */
   async function download(it, onProgress) {
     if (!it || !it.url) throw new Error('无效的媒体条目');
-    var resp = await fetch(it.url, { credentials: 'include' });
+    var resp = await fetch(it.url, { credentials: 'same-origin' });
     if (!resp.ok) throw new Error('HTTP ' + resp.status + ' ' + resp.statusText);
     var len = Number(resp.headers.get('Content-Length')) || 0;
     var name = safeName(it.title) + '.' + extOf(it.url, it.type);

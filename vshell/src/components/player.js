@@ -67,7 +67,10 @@
    */
   function create(opts) {
     opts = opts || {};
-    var state = { playing: false, duration: 0, muted: !!opts.mutedAutoplay, rate: 1, fullscreen: false, previewUrl: '' };
+    var state = { playing: false, duration: 0, muted: !!opts.mutedAutoplay, rate: 1, fullscreen: false, previewUrl: '',
+      // v0.6.183 用户需求「抖音刷与详情页相互切换时，要自动同步进度」：
+      // 跨页接力秒数（core/playpos.js 交接；装载源时一次性 seek 过去）
+      startAt: Number(opts.startAt) || 0 };
     var dashPlayer = null;
     var hlsPlayer = null;   // m3u8（HLS）播放器（hls.js，全局 Hls 由 app.html 加载）
 
@@ -78,11 +81,32 @@
       playsinline: '',
       'x5-playsinline': '',
       webkitPlaysinline: '',
-      preload: 'metadata',
+      // v0.6.137：允许调用方覆盖（feed 预取下一屏必须 'auto'——'metadata' 只拉
+      // 元数据不拉数据，提前建好的下一屏等于白建）；详情页等仍用 metadata
+      preload: opts.preload || 'metadata',
       // 禁用浏览器视频浮层（Edge 快速操作 / PiP 按钮）：无原生 UI
       disablepictureinpicture: '',
       controlslist: 'nodownload noremoteplayback noplaybackrate',
     });
+
+    /* v0.6.183 跨页进度接力：seek 必须等时长可信——原生分支等 loadedmetadata、
+       HLS 分支等 MSE 初始化（MANIFEST_PARSED 也会触发一次），都没等到则 300ms
+       轮询兜底，最长 6s。一次性：startDone 之后不再动（重试/让路重载不会把用户
+       从当前观看位置拽回旧位置）。 */
+    var startAt = 0, startDone = false, startTimer = null, startDeadline = 0;
+    function jumpToStart() {
+      startTimer = null;
+      if (startDone || !startAt) return;
+      var d = video.duration;
+      if (d && isFinite(d) && d > 0) {
+        startDone = true;
+        video.removeEventListener('loadedmetadata', jumpToStart);
+        video.removeEventListener('durationchange', jumpToStart);
+        try { video.currentTime = Math.max(0, Math.min(startAt, d - 0.5)); } catch (e) { /* noop */ }
+        return;
+      }
+      if (Date.now() < startDeadline) startTimer = setTimeout(jumpToStart, 300);
+    }
     // v0.2.6 加载背景用封面（用户需求：刚进入详情页时不用纯黑）：
     // video.poster 负责源加载前的标准封面；root 背景图兜底
     // （video 未渲染帧时透出，加载失败/黑帧期也可见）
@@ -137,19 +161,28 @@
     }
     function seekToPct(pct) {
       if (!state.duration) return;
-      video.currentTime = (pct / 100) * state.duration;
+      // v0.6.170：与 onBarHover 同款防御——条被隐藏/未布局时 width=0，
+      // (clientX-left)/0 会算出 Infinity/NaN 灌进 currentTime（NaN 抛错、
+      // 超大值被浏览器钳到末尾）→ 一律先夹到 0-100 且拒绝非有限值
+      if (!isFinite(pct)) return;
+      pct = Math.max(0, Math.min(100, pct));
+      var t = (pct / 100) * state.duration;
+      if (!isFinite(t)) return;
+      video.currentTime = t;
     }
     bar.addEventListener('pointerdown', function (e) {
       barDragging = true;
       bar.classList.add('vshell-player-bar-dragging');
       bar.setPointerCapture(e.pointerId);
       var r = bar.getBoundingClientRect();
+      if (!r.width) return;                 // v0.6.170：条不可见时不 seek
       seekToPct(((e.clientX - r.left) / r.width) * 100);
       setFillUI(barPct() / 100);   // 拖动即时反馈（不依赖 timeupdate；分段模式同样生效）
     });
     bar.addEventListener('pointermove', function (e) {
       if (!barDragging) return;
       var r = bar.getBoundingClientRect();
+      if (!r.width) return;
       seekToPct(((e.clientX - r.left) / r.width) * 100);
       setFillUI(barPct() / 100);   // KKAV：拖动期暂停轮询、fill 跟手
     });
@@ -193,6 +226,8 @@
     var seekPrevOn = false;
     var prevVideo = null;        // 独立预览 video（隐藏渲染，可出帧）
     var prevReady = false;       // 预览源已就绪（可 seek/截帧）
+    var prevNoFrame = false;     // 预览源已确认出不了帧（HLS/blob 原生播不了）
+    var prevCheckTimer = null;   // 出帧探测定时器（见 showSeekPrev）
     var prevPendingT = null;     // 待 seek 目标（节流：seeked 后再追最新）
     function makeSeekPrev() {
       seekPrevCv = V.utils.el('canvas', {
@@ -211,10 +246,23 @@
         if (pctx) pctx.drawImage(prevVideo, 0, 0, seekPrevCv.width, seekPrevCv.height);
       } catch (e) { /* noop */ }
     }
+    // v0.6.107：这个预览源能不能被原生 <video> 播（判定条件与 setSrc 选 hls.js
+    // 的那一处**保持一致**）——不能播就别建 video，否则既发一个注定失败的请求
+    // （白耗流量）又给不出帧。
+    // v0.6.129：blob: 不再视为「不能原生播」——本地视频的 objectURL 就是 blob:
+    // 且原生可播（此前一律返回 false → 本地视频悬停预览永远无帧）。HLS 主列表
+    // 转的 blob 在原生 <video> 上会失败，由既有 prevCheckTimer（1200ms）兜底
+    // 打上 no-frame（隐藏画面区、只留时间戳）。
+    function previewNativePlayable(url) {
+      if (!url) return false;
+      if (typeof Hls !== 'undefined' && /\.m3u8(\?|#|$)/i.test(url)) return false;
+      return true;
+    }
     function ensurePrevVideo() {
       if (prevVideo && prevVideo._src === state.previewUrl) return prevVideo;
       if (prevVideo) { try { prevVideo.remove(); } catch (e) { /* noop */ } prevVideo = null; }
       if (!state.previewUrl) return null;
+      if (!previewNativePlayable(state.previewUrl)) { prevNoFrame = true; return null; }
       prevVideo = document.createElement('video');
       prevVideo.muted = true;
       prevVideo.playsinline = '';
@@ -223,8 +271,11 @@
       prevVideo.style.cssText = 'position:absolute;left:-9999px;top:0;width:160px;height:90px;opacity:0;pointer-events:none;';
       prevVideo._src = state.previewUrl;
       prevReady = false;
+      prevNoFrame = false;   // 换源：清掉上一轮的「出不了帧」判定
       prevVideo.addEventListener('loadeddata', function () {
         prevReady = true;
+        prevNoFrame = false;
+        if (seekPrev) seekPrev.classList.remove('no-frame');
         if (prevPendingT !== null) {
           try { prevVideo.currentTime = prevPendingT; } catch (e) { /* noop */ }
         }
@@ -252,6 +303,21 @@
       // （160+padding8）在 border-box 下多算了 8px → 右侧永远留 8px
       // 空隙（用户：右边距大）。先 is-on 显示再量 offsetWidth
       seekPrev.classList.add('is-on');
+      // v0.6.107 无帧降级（用户 2026-09-24 裁定）：HLS(m3u8)/blob 源原生 <video>
+      // 播不了 → loadeddata 永不触发 → 画面区是一块纯黑矩形。做法：注册预览源后
+      // 1.2s 仍拿不到帧就加 no-frame（CSS 隐藏画面区 → 退化成纯时间戳气泡）；
+      // 判定结果记在 prevNoFrame 上，后续每次显示立即生效，不再重现黑框
+      if (prevNoFrame) {
+        seekPrev.classList.add('no-frame');
+      } else if (!prevReady && !prevCheckTimer) {
+        prevCheckTimer = setTimeout(function () {
+          prevCheckTimer = null;
+          if (!prevReady && seekPrevOn && seekPrev) {
+            prevNoFrame = true;
+            seekPrev.classList.add('no-frame');
+          }
+        }, 1200);
+      }
       try {
         var pw = seekPrev.offsetWidth || 168;
         var br = bar.getBoundingClientRect();
@@ -274,7 +340,8 @@
           } catch (e) { /* noop */ }
         }
       } else {
-        seekPrev.classList.add('no-frame');   // 无直链：只显示时间戳
+        prevNoFrame = true;                   // 无直链：只显示时间戳（不留黑框）
+        seekPrev.classList.add('no-frame');
       }
     }
     function hideSeekPrev() {
@@ -449,38 +516,73 @@
       rateBtn.textContent = '1.0x';
     }
 
-    function setSrc(url) {
+    // 注意：第二参数名**不能叫 opts** —— 会遮蔽工厂级 opts（mutedAutoplay 等），
+    // v0.6.130 曾因此让所有 m3u8 直链播放在 setSrc 里抛 TypeError。
+    function setSrc(url, loadOpts) {
       destroyDash();
       destroyHls();
       resetRate();
+      // v0.6.183 跨页进度接力：显式 loadOpts.startAt 优先，其次 create({startAt})；
+      // 用过即清（state.startAt = 0），重试/重载不会重复 seek
+      startAt = Number((loadOpts && loadOpts.startAt) || state.startAt || 0) || 0;
+      state.startAt = 0;
+      startDone = false;
+      startDeadline = Date.now() + 6000;
+      if (startAt) {
+        video.addEventListener('loadedmetadata', jumpToStart);
+        video.addEventListener('durationchange', jumpToStart);
+      }
       // v0.5.6 第十四轮：记录直链供进度条预览的独立 video 使用
       state.previewUrl = url || '';
       // m3u8（HLS）：Chromium 原生 <video> 不播 → 走 hls.js（全局 Hls 已由
       // app.html 加载）。未加载/不支持 MSE 时降级原生 video（报错路径一致）。
-      // blob: URL 也走 hls.js（detail.js 的 master ABR 转 blob）
+      // v0.6.129 修复：blob: URL **不再无条件走 hls.js** —— 本地视频的
+      // objectURL 也是 blob:，交给 hls.js 会拿它当清单去解析普通 MP4
+      // （attach/detach 死循环、readyState 恒 0、封面上的转圈永不消失；
+      // 用户报「本地视频播不动」）。现在只有 URL 自带 m3u8，或调用方**显式
+      // 声明** opts.hls（feed.js loadIntoPlayer / detail.js setupPlayer 的
+      // HLS 主列表转 blob 场景）才走 hls.js。
+      var _isM3u8 = /\.m3u8(\?|#|$)/i.test(url);
       if (typeof Hls !== 'undefined' && Hls.isSupported() &&
-          (/\.m3u8(\?|#|$)/i.test(url) || /^blob:/i.test(url))) {
+          (_isM3u8 || (loadOpts && loadOpts.hls))) {
         // 静音自动播放（抖音刷页）：muted 必须在 hls 初始化前设置
         if (opts.mutedAutoplay) video.muted = true;
         var hls = new Hls();
+        // v0.6.170 用户报「右下角经常提示播放错误：buff…，但视频往往又能放出来」：
+        // 缓冲区类致命错误（bufferAppendError / bufferAddCodecError / bufferStalledError …）
+        // hls.js 能用 recoverMediaError() 自救（重建 MediaSource 后接着播、位置不丢），
+        // 旧实现一律 destroy + 弹错误 → 纯噪音。现在先自救（最多 2 次），救不回才提示。
+        var bufRecover = 0;
         hls.on(Hls.Events.ERROR, function (e, d) {
-          if (d && d.fatal) {
-            try { hls.destroy(); } catch (e2) { /* noop */ }
-            hlsPlayer = null;
-            video.removeAttribute('src');
-            try { V.toast.error('播放错误：' + (d.details || 'hls error')); } catch (err) { /* noop */ }
+          if (!d || !d.fatal) return;
+          var det = String(d.details || '');
+          if (det.indexOf('buffer') === 0 && bufRecover < 2) {
+            bufRecover++;
+            try { hls.recoverMediaError(); return; } catch (e3) { /* 自救失败 → 落到下面提示 */ }
           }
+          try { hls.destroy(); } catch (e2) { /* noop */ }
+          hlsPlayer = null;
+          video.removeAttribute('src');
+          // v0.6.228：调用方（详情页）可挂 onFatal 落一条带「重试」的常驻提示条；
+          // 未挂时保持旧行为（仅 toast）。
+          if (opts && typeof opts.onFatal === 'function') {
+            try { opts.onFatal(det || 'hls error'); } catch (e4) { /* noop */ }
+          }
+          try { V.toast.error('播放错误：' + (det || 'hls error')); } catch (err) { /* noop */ }
         });
         hls.on(Hls.Events.MANIFEST_PARSED, function (e, data) {
           state.duration = data.totalduration || state.duration || 0; // 清单总时长
+          if (startAt) jumpToStart();   // v0.6.183：接力秒数（HLS 清单就绪）
         });
         hls.loadSource(url);
         hls.attachMedia(video);   // 注意：attach 前 video 不能设 src / 不能已绑定别的 hls
         hlsPlayer = hls;
+        if (startAt) jumpToStart();   // v0.6.183：接力秒数（HLS 分支）
         return;
       }
       video.src = url;
       video.load();
+      if (startAt) jumpToStart();   // v0.6.183：接力秒数（原生直链分支）
     }
 
     /** 播放 bilibili DASH：动态构造 MPD（SegmentBase 单文件模式） */
@@ -502,6 +604,9 @@
       dashPlayer = dashjs.MediaPlayer().create();
       dashPlayer.on(dashjs.MediaPlayer.events.ERROR, function (e) {
         var msg = e && e.error && (e.error.message || e.error.code) || (e && e.message) || '未知';
+        if (opts && typeof opts.onFatal === 'function') {
+          try { opts.onFatal(msg); } catch (e4) { /* noop */ }
+        }
         try { V.toast.error('播放错误：' + msg); } catch (err) { /* noop */ }
       });
       // 详情页：不自动播放（等用户点击播放键，规避无手势有声播放被策略拒绝）；
@@ -563,7 +668,8 @@
     // v0.2.0 观看历史：正式播放连续满 5s → V.watched.mark（opts.watchId 传入）
     var wm = null, wLast = null;
     if (opts.watchId && V.watched && V.watched.machine) {
-      wm = V.watched.machine(opts.watchId);
+      // v0.6.117 修复 B4：带 opts.sourceId（条目归属源）→ watched 写对应源的桶
+      wm = V.watched.machine(opts.watchId, opts.sourceId);
       video.addEventListener('play', function () {
         if (wm) { wm.onPlay(); wLast = performance.now(); }
       });
@@ -646,7 +752,9 @@
     function pokeControls() {
       root.classList.add('vshell-player-controls-visible');
       clearTimeout(hideTimer);
-      if (state.playing && !barDragging && (opts.mutedAutoplay || state.fullscreen)) {
+      // v0.6.106：横滑调进度期间也不隐藏（swipe 见下「全屏横滑」段，
+      // var 提升到函数顶部，pokeControls 调用时读到当前值）
+      if (state.playing && !barDragging && !swipe && (opts.mutedAutoplay || state.fullscreen)) {
         hideTimer = setTimeout(function () {
           peekAt(lastPX, lastPY);   // v0.5.4：隐藏前保留悬停的控件（只隐藏其他）
           root.classList.remove('vshell-player-controls-visible');
@@ -661,6 +769,89 @@
         pokeControls();
       }
     });
+
+    // ===== 全屏横滑调进度（v0.6.106）=====
+    // 用户需求：移动端全屏播放时，左右滑动屏幕调整进度。
+    // 规则（用户 2026-09-24 裁定）：
+    //   · 仅「触屏（pointerType==='touch'）+ 全屏」生效，桌面鼠标路径不变；
+    //   · 整屏宽 = clamp(总时长×10%, 30s, 180s)——短片精确、长片不磨人；
+    //   · 滑动中只预览不跳转（复用进度条悬停浮层 showSeekPrev：截帧 +
+    //     时间戳，浮层沿进度条跟随目标位置），松手才真正 seek；
+    //   · 起手落在控件/进度条上的不接管（进度条自带拖拽 seek，避免争抢）；
+    //   · 识别为横滑后吞掉浏览器补发的 click——否则会触发 video 的
+    //     「点一下=播放/暂停」（player.js 末尾那个 click 监听）。
+    // 基准时刻取**起手瞬间**的 currentTime：视频在滑动期间照常播放，
+    // 若以实时位置为基准，目标位置会随播放漂移（手感发飘）。
+    var SWIPE_MIN_PX = 10;      // 横滑判定阈值（低于它仍按点击处理）
+    // 松手后这段时间内到达的 click 视为手势残留（浏览器可能在 touchend 后补发
+    // 一个 click）。**一次性 + 超时双重解除**：吞掉一个即解除，超时也解除——
+    // 避免「滑完立刻轻点想暂停却被吃掉」（v0.6.107 修正；实测 Chromium 横滑后
+    // 并不补发 click，此守卫是跨引擎兜底）
+    var SWIPE_CLICK_MS = 350;
+    var swipe = null;           // { id, x0, y0, t0, active }；pokeControls 也读它
+    var swipeEndAt = 0, swipeClickArmed = false;
+    function swipeSpan() {      // 整屏宽对应的时长（秒）
+      var d = state.duration || (video && video.duration) || 0;
+      if (!d || !isFinite(d)) return 0;
+      return Math.max(30, Math.min(180, d * 0.1));
+    }
+    // 起手位置 + 横向位移 → { t 目标秒数, pct 目标百分比 }；时长未知返回 null
+    function swipeTarget(s, dx) {
+      var d = state.duration || (video && video.duration) || 0;
+      var w = root.clientWidth || 0;
+      var span = swipeSpan();
+      if (!d || !w || !span) return null;
+      var t = Math.max(0, Math.min(d, s.t0 + (dx / w) * span));
+      return { t: t, pct: (t / d) * 100 };
+    }
+    root.addEventListener('pointerdown', function (e) {
+      if (e.pointerType !== 'touch' || !state.fullscreen) return;
+      if (e.target !== root && e.target !== video) return;   // 控件/进度条自理
+      swipe = { id: e.pointerId, x0: e.clientX, y0: e.clientY, t0: video.currentTime, active: false };
+    });
+    root.addEventListener('pointermove', function (e) {
+      if (!swipe || swipe.id !== e.pointerId) return;
+      var dx = e.clientX - swipe.x0, dy = e.clientY - swipe.y0;
+      if (!swipe.active) {
+        if (Math.abs(dx) < SWIPE_MIN_PX) return;
+        if (Math.abs(dx) <= Math.abs(dy)) { swipe = null; return; }   // 纵向：不接管
+        swipe.active = true;
+        // 捕获指针：划到控件上方/移出 root 时事件仍回到 root（全屏下 root 即视口）
+        try { root.setPointerCapture(e.pointerId); } catch (err) { /* noop */ }
+      }
+      var g = swipeTarget(swipe, dx);
+      if (g) showSeekPrev(g.pct);   // 滑动中只预览，不改 currentTime
+    });
+    function endSwipe(e, commit) {
+      if (!swipe || swipe.id !== e.pointerId) return;
+      var s = swipe;
+      swipe = null;
+      if (!s.active) return;        // 未成手势：走正常点击流程
+      swipeEndAt = performance.now();
+      swipeClickArmed = true;
+      if (commit) {
+        var g = swipeTarget(s, e.clientX - s.x0);
+        if (g) {
+          seekToPct(g.pct);
+          // 与进度条拖拽一致：seek 期间去掉宽度过渡（避免「从旧值动画到目标」，
+          // bar-seeking 由 seeked 监听里的 settle 定时器移除）
+          bar.classList.add('vshell-player-bar-seeking');
+        }
+      }
+      hideSeekPrev();
+      pokeControls();
+      try { root.releasePointerCapture(e.pointerId); } catch (err) { /* noop */ }
+    }
+    root.addEventListener('pointerup', function (e) { endSwipe(e, true); });
+    root.addEventListener('pointercancel', function (e) { endSwipe(e, false); });
+    // 横滑（touch-action:none 下浏览器仍可能补一个 click）→ 捕获阶段吞掉
+    root.addEventListener('click', function (e) {
+      if (swipeClickArmed && performance.now() - swipeEndAt < SWIPE_CLICK_MS) {
+        swipeClickArmed = false;   // 一次性：只吞手势自己补发的那一个
+        e.stopPropagation();
+        e.preventDefault();
+      }
+    }, true);
 
     // v0.5.4 用户需求：自动隐藏时，悬停在任意控件上 → 只隐藏其他控件、
     // 当前悬停的控件不隐藏。实现 = 隐藏前检查（A 方案）：mousemove 记录
@@ -720,7 +911,7 @@
     return {
       root: root,
       video: video,
-      load: function (src) { setSrc(src); },
+      load: function (src, opts) { setSrc(src, opts); },
       loadDash: function (playInfo) { setDash(playInfo); },
       play: function () {
         // 有声优先：静音只是无手势自动播放被拒时的兜底（用户需求）
@@ -764,7 +955,9 @@
       destroy: function () {
         hideSeekPrev();
         if (prevVideo) { try { prevVideo.remove(); } catch (e) { /* noop */ } prevVideo = null; }
+        if (prevCheckTimer) { clearTimeout(prevCheckTimer); prevCheckTimer = null; }
         if (seekSettleTimer) { clearTimeout(seekSettleTimer); seekSettleTimer = null; }
+        if (startTimer) { clearTimeout(startTimer); startTimer = null; }   // v0.6.183 接力轮询
         if (offGapSelf) { try { offGapSelf(); } catch (e) {} offGapSelf = null; }
         destroyDash();
         destroyHls();

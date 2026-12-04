@@ -74,6 +74,12 @@
   var roleExcludes = {};            // {角色名: {id: true}}（v0.6.65 角色级排除表——主源内存态）
   var listeners = [];
 
+  /** v0.6.233：剥不可见字符（U+00AD 软连字符 / 零宽 / bidi 控制等）后再做标题
+   *  匹配——站点会用这类字符绕过「排除词」子串匹配（详见 core/utils.js 注释）。 */
+  function stripInvis(s) {
+    return (V.utils && V.utils.stripInvis) ? V.utils.stripInvis(s) : String(s == null ? '' : s);
+  }
+
   function normalize(t) {
     if (!t || typeof t !== 'object') return null;
     var name = String(t.name || '').trim();
@@ -408,6 +414,24 @@
     return null;
   }
 
+  /** v0.6.244：同名角色可能**同时存在于多个源桶**（listAll 是并集视图：
+   *  「首个源条目 + featured 并集」），而写操作过去只落 srcOfRole() 的**第一个**
+   *  桶。用户报「代表作无法手动取消」的真因就在这里：取消 211839 实际是
+   *  「加进 A 桶 → 再从 A 桶删掉」，而持有它的 B 桶从未被触碰 ⇒ 并集视图里
+   *  条目永远还在（实测：kkav 桶 ["255540"]、17c 桶 ["211839"]，点两次星标
+   *  只在 kkav 桶里一加一减，17c 桶纹丝不动）。
+   *  故所有**写**路径都要覆盖全部桶（读取仍是并集）。 */
+  function roleBuckets(name) {
+    var out = [];
+    srcIds().forEach(function (id) {
+      var d = dataOf(id);
+      (d.chars || []).forEach(function (c) {
+        if (c && c.name === name) out.push({ srcId: id, data: d, char: c });
+      });
+    });
+    return out;
+  }
+
   /** 重新加载当前数据源数据 + 广播（数据源切换后由 app.js 统一调用） */
   function reload() {
     invalidateAllSrc();
@@ -633,37 +657,67 @@
   /** 代表作（v0.5.6 第二十轮需求 4：支持**多个**——toggle 语义；v0.5.7 按源）：
    *  setFeatured(name, videoId, meta?)——videoId 已在列表 → 移除（含快照）；
    *  不在 → 加入（meta 快照随存，marquee 卡直接渲染）；videoId 空 = 清空全部。
-   *  返回设置后的状态（true = 现在是代表作）。 */
+   *  返回设置后的状态（true = 现在是代表作）。
+   *  v0.6.244：**跨桶**——同名角色在多个源桶各有一份数据（listAll 并集显示），
+   *  移除必须覆盖**每个**含该 id 的桶，否则并集视图里「取消不掉」（实测用户
+   *  的两个代表作分别在 kkav / 17c 两个桶里）。新增仍写入规范桶（首桶）。 */
   function setFeatured(name, videoId, meta) {
-    var sid = srcOfRole(name);
-    if (!sid) return false;
-    var d = dataOf(sid);
-    var c = null;
-    d.chars.forEach(function (x) { if (x.name === name) c = x; });
-    if (!c) return false;
-    var next = false;
     var s2 = String(videoId || '').trim();
-    if (!Array.isArray(c.featured)) c.featured = [];
-    if (!c.featuredMetas || typeof c.featuredMetas !== 'object') c.featuredMetas = {};
+    var buckets = roleBuckets(name);
+    if (!buckets.length) return false;
     if (!s2) {
-      c.featured = [];
-      c.featuredMetas = {};
-      next = false;
-    } else {
-      var i = c.featured.indexOf(s2);
-      if (i >= 0) {
-        c.featured.splice(i, 1);
-        delete c.featuredMetas[s2];
-        next = false;
-      } else {
-        c.featured.push(s2);
-        if (meta && meta.id) c.featuredMetas[s2] = meta;
-        next = true;
-      }
+      buckets.forEach(function (b) {
+        b.char.featured = [];
+        b.char.featuredMetas = {};
+        persistSrcData(b.srcId, b.data);
+      });
+      notify();
+      return false;
     }
-    persistSrcData(sid, d);
+    var present = buckets.filter(function (b) {
+      return Array.isArray(b.char.featured) && b.char.featured.indexOf(s2) >= 0;
+    });
+    if (present.length) {
+      present.forEach(function (b) {
+        var i = b.char.featured.indexOf(s2);
+        if (i >= 0) b.char.featured.splice(i, 1);
+        if (b.char.featuredMetas && typeof b.char.featuredMetas === 'object') delete b.char.featuredMetas[s2];
+        persistSrcData(b.srcId, b.data);
+      });
+      notify();
+      return false;
+    }
+    var t = buckets[0];
+    if (!Array.isArray(t.char.featured)) t.char.featured = [];
+    if (!t.char.featuredMetas || typeof t.char.featuredMetas !== 'object') t.char.featuredMetas = {};
+    t.char.featured.push(s2);
+    if (meta && meta.id) t.char.featuredMetas[s2] = meta;
+    persistSrcData(t.srcId, t.data);
     notify();
-    return next;
+    return true;
+  }
+
+  /** v0.6.240：**只更新代表作快照**（不动 featured 列表）——元数据自愈专用。
+   *  ★不能用 setFeatured 代替：它是 toggle（已在列表 → 移除并删快照），
+   *  自愈时调用会把用户的代表作**删掉**。仅在 id 已是代表作时写入。
+   *  v0.6.244：**写入每个持有该 id 的桶**——并集视图取并集快照，只写一个桶
+   *  会出现「条目在、快照缺」（实测 `featured` 有两条而 `featuredMetas`
+   *  只有一条）。
+   *  返回是否写成功。 */
+  function updateFeaturedMeta(name, videoId, meta) {
+    var s2 = String(videoId || '').trim();
+    if (!s2 || !meta || meta.id !== s2) return false;
+    var hit = roleBuckets(name).filter(function (b) {
+      return Array.isArray(b.char.featured) && b.char.featured.indexOf(s2) >= 0;
+    });
+    if (!hit.length) return false;
+    hit.forEach(function (b) {
+      if (!b.char.featuredMetas || typeof b.char.featuredMetas !== 'object') b.char.featuredMetas = {};
+      b.char.featuredMetas[s2] = meta;
+      persistSrcData(b.srcId, b.data);
+    });
+    notify();
+    return true;
   }
 
   /** v0.5.6 第十九轮需求 2：查某视频是否为某角色的代表作——**全局生效**：
@@ -841,6 +895,9 @@
    *  的出现 [0,6) 被 [0,9) 覆盖 → false；标题「abc string def」→ 独立
    *  出现 → true；标题「substring string」→ 有一次独立 → true。 */
   function kwHitTitle(lowTitle, lowKw, kwExcls) {
+    // v0.6.233：先剥不可见字符（U+00AD 软连字符等）——否则排除词会被绕过
+    lowTitle = stripInvis(lowTitle);
+    lowKw = stripInvis(lowKw);
     if (!lowKw || !lowTitle || lowTitle.indexOf(lowKw) < 0) return false;
     if (!kwExcls || !kwExcls.length) return true;
     // 关键词全部出现区间（允许重叠：aa 在 aaa 中出现 2 次）
@@ -856,7 +913,7 @@
     // 全部排除词的区间
     var exSpans = [];
     kwExcls.forEach(function (e) {
-      var le = String(e).toLowerCase();
+      var le = stripInvis(String(e).toLowerCase());
       if (!le) return;
       var q = 0;
       while (true) {
@@ -881,7 +938,7 @@
   }
   function matchTitleOn(d, title) {
     if (!title || !d.chars.length) return [];
-    var low = String(title).toLowerCase();
+    var low = stripInvis(String(title).toLowerCase());   // v0.6.233 见 stripInvis
     var out = [];
     d.chars.forEach(function (c) {
       var hit = false;
@@ -893,7 +950,8 @@
       });
       // v0.6.31 全局排除词（原 v0.5.9 exclusions）——标题含任一 → 整段失败
       if (hit && (c.globalExclusions || []).some(function (x) {
-        return x && low.indexOf(String(x).toLowerCase()) >= 0;
+        var w = stripInvis(String(x || '').toLowerCase());
+        return w && low.indexOf(w) >= 0;
       })) hit = false;
       if (hit) out.push({
         name: c.name,
@@ -1014,7 +1072,7 @@
    *  v0.6.30 多角色无冲突：已有角色 → 直接返回全部（不再自动增删）；
    *  无角色 → 标题命中**全部**自动赋予（数组）。返回
    *  { kind:'char', chars:[角色对象...] } 或 { kind:'none' }。 */
-  function charForOn(d, id, title, persistFn) {
+  function charForOn(d, id, title, persistFn, upId) {
     if (!id) return { kind: 'none' };
     var arr = vcArr(d, id);
     if (arr && arr.length) {
@@ -1027,9 +1085,13 @@
     if (d.removedIds[id] === true) return { kind: 'none' };
     var hits = matchTitleOn(d, title);
     // v0.6.65：角色级排除——被排除的角色不自动赋予该视频
+    // v0.6.238：改走 isRoleExcluded（多键 + 跨源），否则源/id 形态漂移后
+    // 自动赋予会把该角色加回来（用户看到「排除过的视频又带上角色」）
     if (d.roleExcludes) {
+      var _upSrc = upId || primaryId();
       hits = hits.filter(function (h) {
-        return !(d.roleExcludes[h.name] && d.roleExcludes[h.name][id]);
+        try { return !isRoleExcluded(h.name, _upSrc, id); }
+        catch (e) { return !(d.roleExcludes[h.name] && d.roleExcludes[h.name][id]); }
       });
     }
     if (d.removedIds[id] && typeof d.removedIds[id] === 'object') {
@@ -1048,9 +1110,9 @@
    *  该源键）；item 无 sourceId / local → 主源（原逻辑）。 */
   function charFor(id, item) {
     var sid = item && item.sourceId && item.sourceId !== 'local' ? item.sourceId : null;
-    if (!sid) return charForOn(mainData(), id, item && item.title, persistVideo);
+    if (!sid) return charForOn(mainData(), id, item && item.title, persistVideo, primaryId());
     var d = dataOf(sid);
-    return charForOn(d, id, item && item.title, function () { persistSrcData(sid, d); });
+    return charForOn(d, id, item && item.title, function () { persistSrcData(sid, d); }, sid);
   }
 
   /** 归一化视频快照（角色主页「手动添加」数据；meta 缺失时只保 id） */
@@ -1267,35 +1329,115 @@
 
   /* ---------- v0.6.65 角色级排除表 ---------- */
 
+  /* ★v0.6.238 多键 + 跨源（用户报「角色页排除后重启应用，有些视频会回去」）：
+   * 原实现只按「当前源分片 + 裸 id」记账/查询，而**同一条目跨重启的（源,id）
+   * 会变**——三种实测形态：
+   *   ① 手动管理表条目的源被 resolveMeta 跨源改写（实测 61399 记在 17c、实际是
+   *      kkav 的视频，v0.6.212/236）→ 写入落在 17c 分片，重启后按 kkav 查 → 漏；
+   *   ② 同一视频的**其他源副本**（在 17c 上排除了，91n 的同一视频仍命中关键词）；
+   *   ③ 身份层归并后**成员卡 ↔ 组卡**（`grp:cid:…`）互换 → id 形态变了。
+   * 现在：写入时同时记 `id:<裸id>` / `<源>:<裸id>` / `cid:<cid>` / `grp:<cid>`
+   * 四种键；查询时对**全部候选源分片**做键集比对（旧数据的裸 id 键仍直接命中）。
+   * 语义按用户本意：排除 = 「这个角色不显示**这个视频**」→ 认内容身份（cid），
+   * 因此别的源的同一视频、本地副本、组卡形态都一并排除。
+   * 代价（已知）：跨分片比裸 id 有撞 id 风险（如 kkav 51619 ≠ 91n 51619）——
+   * 但条目要同时命中该角色关键词才会现身，实测风险极低，且漏排除（用户已报）
+   * 比偶发多排除更糟。 */
+  function rexKeySet(srcId, id) {
+    var ks = {};
+    if (!id) return ks;
+    ks['id:' + id] = 1;
+    if (srcId && srcId !== 'local') ks[srcId + ':' + id] = 1;
+    var cid = '';
+    if (String(id).indexOf('grp:') === 0) cid = String(id).slice(4);
+    else {
+      try {
+        var info = (V.contentId && V.contentId.lookup) ? V.contentId.lookup(srcId, id) : null;
+        if (info && info.cid) cid = info.cid;
+      } catch (e) { /* noop */ }
+    }
+    if (cid) { ks['cid:' + cid] = 1; ks['grp:' + cid] = 1; }
+    /* 组卡形态 ↔ 成员卡形态互换：组卡的键集并入所有成员的裸 id / 源:id；
+     * 成员卡的 `grp:<cid>` 键（上面已加）对应旧数据里「按组卡 id 排除」的记录。
+     * 没有这步，旧数据（表里只有裸 id）在视频归并成组卡后就会漏排除。 */
+    try {
+      if (String(id).indexOf('grp:') === 0 && V.aggregations && V.aggregations.getGroup) {
+        var g = V.aggregations.getGroup(id);
+        ((g && g.members) || []).forEach(function (m) {
+          if (!m || !m.id) return;
+          ks[m.id] = 1;
+          ks['id:' + m.id] = 1;
+          if (m.src && m.src !== 'local') ks[m.src + ':' + m.id] = 1;
+        });
+      }
+    } catch (e) { /* noop */ }
+    return ks;
+  }
+  /** 查询分片顺序：本源 → 激活源 → 全部候选源 → 主源（去重） */
+  function rexSlices(own) {
+    var out = [];
+    function push(s) { if (s && s !== 'local' && out.indexOf(s) < 0) out.push(s); }
+    push(own);
+    try { (V.multisource.activeSources() || []).forEach(push); } catch (e) { /* noop */ }
+    try { (V.multisource.allCandidates() || []).forEach(push); } catch (e) { /* noop */ }
+    push(primaryId());
+    return out;
+  }
+
   /** 某源某角色是否排除某视频（排除 = 该角色不再自动赋予该视频 +
    *  从角色列表剔除；**不算手动管理**，不进 manManaged 表） */
   function isRoleExcluded(name, srcId, id) {
     if (!name || !id) return false;
-    var sid = srcId && srcId !== 'local' ? srcId : primaryId();
-    var d = dataOf(sid);
-    return !!(d.roleExcludes && d.roleExcludes[name] && d.roleExcludes[name][id]);
+    var own = srcId && srcId !== 'local' ? srcId : primaryId();
+    var ks = rexKeySet(srcId, id);
+    var sl = rexSlices(own);
+    for (var i = 0; i < sl.length; i++) {
+      var d;
+      try { d = dataOf(sl[i]); } catch (e) { continue; }
+      var per = d.roleExcludes && d.roleExcludes[name];
+      if (!per) continue;
+      if (per[id]) return true;                 // 旧数据：裸 id 键
+      for (var k in ks) if (per[k]) return true;   // 新键：id:/源:id/cid:/grp:
+    }
+    return false;
   }
 
-  /** 该角色在某源排除的视频 id 数组（角色页段2 剔除 / 段1 过滤用） */
+  /** 该角色在某源排除的视频 id 数组（角色页段2 剔除 / 段1 过滤用）。
+   *  v0.6.238：表内混有多键（`id:`/`源:id`/`cid:`/`grp:`）——这里只返回
+   *  **裸 id 形态**的键（去重），保持调用方（隐式按 id 比对）的语义不变。 */
   function roleExcludedIds(name, srcId) {
     if (!name || !srcId) return [];
     var d = dataOf(srcId);
     if (!d.roleExcludes || !d.roleExcludes[name]) return [];
-    return Object.keys(d.roleExcludes[name]);
+    var seen = {};
+    var out = [];
+    Object.keys(d.roleExcludes[name]).forEach(function (k) {
+      if (!k || k.indexOf('id:') === 0 || k.indexOf('cid:') === 0 || k.indexOf('grp:') === 0) return;
+      if (k.indexOf(srcId + ':') === 0) { k = k.slice(srcId.length + 1); }
+      if (seen[k]) return;
+      seen[k] = 1;
+      out.push(k);
+    });
+    return out;
   }
 
   /** 设置/清除角色级排除（excl=true 排除；false/undefined 恢复）。
    *  只写排除表（+persist+notify），**不碰** videoChars/manuals——
-   *  调用方（角色页悬停按钮）先 removeRoleFromVideo 剔除角色再调此函数 */
+   *  调用方（角色页悬停按钮）先 removeRoleFromVideo 剔除角色再调此函数。
+   *  v0.6.238：写入整组键（裸 id + 源:id + cid + grp），清除时同样整组删。 */
   function setRoleExcluded(name, srcId, id, excl) {
     if (!name || !id) return false;
     var sid = srcId && srcId !== 'local' ? srcId : primaryId();
     var d = dataOf(sid);
     var re = d.roleExcludes || (d.roleExcludes = {});
     var per = re[name] || (re[name] = {});
-    if (excl) per[id] = true;
-    else {
+    var ks = rexKeySet(srcId, id);
+    if (excl) {
+      per[id] = true;                       // 兼容旧读取路径（裸 id）
+      for (var k in ks) per[k] = true;
+    } else {
       delete per[id];
+      for (var k2 in ks) delete per[k2];
       if (!Object.keys(per).length) delete re[name];
     }
     persistSrcData(sid, d);
@@ -1494,6 +1636,7 @@
     setBanner: setBanner,                 // v0.5.6 第四轮：角色主页背景图
     setBannerFocus: setBannerFocus,       // v0.6.56：背景图焦点（原图归一化）
     setFeatured: setFeatured,             // v0.5.6 第四轮：代表作 videoId
+    updateFeaturedMeta: updateFeaturedMeta,   // v0.6.240：只更新快照（不动列表）
     featuredOf: featuredOf,               // v0.5.6 第十九轮：全局代表作圆点
     setKeywords: setKeywords,
     setExclusions: setExclusions,       // v0.5.9 旧名别名 → setGlobalExclusions

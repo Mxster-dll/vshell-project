@@ -23,8 +23,20 @@
   var MAX_ITEMS = 200;
 
   /** 数据源作用域键：v0.5.6 用户需求——搜索结果缓存按数据源隔离
-   *  （同一搜索词在 acfun/bilibili 结果不同，不可跨源复用） */
-  function ck() { return V.store.scopedKey(CACHE_KEY); }
+   *  （同一搜索词在 acfun/bilibili 结果不同，不可跨源复用）
+   *  v0.6.112 修复：分片改用 **multisource.primary()**（= siteAdapters.current()
+   *  真正在用的那个源，search.js:12/65 用的也是它）。旧实现走 scopedKey 的
+   *  缺省值 V.dataSource.get()——那是单源时代的「当前数据源」键，多源开启后
+   *  会与主源分叉（实测 dataSource=acfun 而主源=kkav）→ 首页 feed 恢复出
+   *  A 源旧列表、却按 B 源适配器取播放源，条条取不到源（卡封面 + 提示重试）。
+   *  无激活源时传 undefined → scopedKey 回退原行为。 */
+  function ck() {
+    var src;
+    try {
+      if (V.multisource && typeof V.multisource.primary === 'function') src = V.multisource.primary();
+    } catch (e) { /* noop */ }
+    return V.store.scopedKey(CACHE_KEY, src || undefined);
+  }
 
   function load() {
     V.store.migrateScoped(CACHE_KEY, ck());   // 旧无后缀键 → 当前源键（一次性）
